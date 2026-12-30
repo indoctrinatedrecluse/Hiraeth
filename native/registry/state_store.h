@@ -20,6 +20,8 @@ struct WidgetSavedState {
     float opacity = 1.0f;
     uint32_t granted_caps = 0;
     bool has_grants = false;
+    uint32_t user_flags = 0;
+    bool has_user_flags = false;
     std::string monitor_id;
 };
 

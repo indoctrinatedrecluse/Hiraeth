@@ -51,7 +51,7 @@ text = "{{time}}"
 | Section | Fields | Notes |
 |---|---|---|
 | `[widget]` | `id` (required), `name`, `version`, `schema_version` (`1`) | `id` keys the unified per-widget state store (`[widget.<id>]`). |
-| `[window]` | `x`, `y`, `width`, `height`, `transparent`, `click_through`, `always_on_top`, `resizable`, `frame`, `backdrop` | Width/height are **logical pixels** scaled automatically per monitor DPI. `frame`: `"none"` / `"glass"` / `"glow"` / `"pill"` / `"minimal"`. `backdrop`: `"none"` / `"acrylic"` / `"mica"` (DWM, Win11 22H2+). |
+| `[window]` | `x`, `y`, `width`, `height`, `transparent`, `click_through`, `always_on_top`, `resizable`, `frame`, `backdrop` | Width/height are **logical pixels** scaled automatically per monitor DPI. `frame`: `"none"` / `"glass"` / `"glow"` / `"pill"` / `"minimal"` (auto-resizes dynamically with the window). `backdrop`: `"none"` / `"acrylic"` / `"mica"` (DWM, Win11 22H2+). |
 | `[render]` | `refresh_ms` (min `100`) | Clamped to protect battery/CPU. |
 | `[capabilities]` | `required = [...]`, `optional = [...]` | Only `clock`, `system.metrics`, and `battery` are auto-granted; all others require explicit user grant (live-toggleable in the Manager Panel). |
 | `[[element]]` | See element types below | Max `64` elements per widget. |
@@ -107,10 +107,11 @@ h=148
 enabled=1
 flags=83
 opacity=1
+user_flags=3
 monitor_id=\\.\DISPLAY1
 ```
 
-State saves are written atomically via `.tmp` + `FlushFileBuffers` + `MoveFileExW`.
+`user_flags` stores per-widget preference bitmasks (e.g., Clock's `24-Hour Format` = bit `0` and `Show Seconds` = bit `1`). State saves are written atomically via `.tmp` + `FlushFileBuffers` + `MoveFileExW`.
 
 ## Hot Reload & Controls
 

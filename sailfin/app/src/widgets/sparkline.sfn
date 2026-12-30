@@ -28,6 +28,7 @@ fn render_sparkline_widget(
     net_down_kbps: i32,
     net_up_kbps: i32,
     bat_pct: i32,
+    bat_display: f64,
     bat_charging: i32,
     has_bat: i32
 ) -> i32 {
@@ -52,7 +53,7 @@ fn render_sparkline_widget(
         if bat_charging != 0 { bat_lbl = bat_lbl + "+"; }
     }
     let _ = scene_circle_ring(scene, 286.0, 29.0, 11.0, 2.6, 0.0, 360.0, 0.18, 0.25, 0.35, 0.70);
-    let mut bat_sweep: f64 = ((bat_pct as f64) / 100.0) * 360.0;
+    let mut bat_sweep: f64 = (bat_display / 100.0) * 360.0;
     if has_bat == 0 { bat_sweep = 360.0; }
     let _ = scene_circle_ring(scene, 286.0, 29.0, 11.0, 2.6, 0.0, bat_sweep, 0.34, 0.86, 0.64, 0.95);
     let _ = scene_text_utf8(scene, 232.0, 21.0, 10.5, 0.78, 0.88, 0.94, 0.90, bat_lbl as *u8, bat_lbl.length as i32);

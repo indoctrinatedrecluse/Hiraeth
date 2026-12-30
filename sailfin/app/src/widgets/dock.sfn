@@ -1,0 +1,60 @@
+// sailfin/app/src/widgets/dock.sfn
+// Minimal App Dock launcher bar using native ShellExecuteW via wde_sys_open_shell_utf8.
+
+import {
+    scene_reset,
+    scene_clear,
+    scene_round_rect,
+    scene_grad_rect,
+    scene_text_utf8,
+    scene_submit,
+    window_clear_hit_zones,
+    window_add_hit_zone
+} from "../native_abi";
+
+fn configure_dock_hit_zones(win: *u8) {
+    let _ = window_clear_hit_zones(win);
+    // WDE_ZONE_BUTTON = 0 (4 evenly spaced tiles inside 320 x 72 logical px).
+    let _ = window_add_hit_zone(win, 8201, 14,  14, 67, 44, 0);  // Files
+    let _ = window_add_hit_zone(win, 8202, 89,  14, 67, 44, 0);  // Notes
+    let _ = window_add_hit_zone(win, 8203, 164, 14, 67, 44, 0);  // Calc
+    let _ = window_add_hit_zone(win, 8204, 239, 14, 67, 44, 0);  // Settings
+}
+
+fn draw_dock_tile(
+    scene: *u8,
+    x: f64,
+    label: string,
+    label_x: f64,
+    dr: f64,
+    dg: f64,
+    db: f64
+) {
+    let _ = scene_round_rect(scene, x, 14.0, 67.0, 44.0, 11.0,
+        0.12, 0.17, 0.25, 0.80,
+        1.0, dr, dg, db, 0.42);
+    // Accent icon pill dot.
+    let _ = scene_round_rect(scene, x + 28.0, 22.0, 11.0, 11.0, 5.5,
+        dr, dg, db, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let _ = scene_text_utf8(scene, label_x, 37.0, 10.5, 0.92, 0.96, 1.0, 0.94, label as *u8, label.length as i32);
+}
+
+fn render_dock_widget(scene: *u8, ren: *u8) -> i32 {
+    scene_reset(scene);
+    let _ = scene_clear(scene, 0.0, 0.0, 0.0, 0.0);
+
+    // Translucent pill dock shell (320 x 72 logical px).
+    let _ = scene_grad_rect(scene, 4.0, 4.0, 312.0, 64.0, 18.0,
+        0.070, 0.105, 0.165, 0.84,
+        0.042, 0.064, 0.104, 0.88);
+    let _ = scene_round_rect(scene, 4.0, 4.0, 312.0, 64.0, 18.0,
+        0.0, 0.0, 0.0, 0.0,
+        1.25, 0.36, 0.68, 0.86, 0.42);
+
+    draw_dock_tile(scene, 14.0,  "Files", 34.0,  0.34, 0.72, 0.96);
+    draw_dock_tile(scene, 89.0,  "Notes", 107.0, 0.94, 0.74, 0.32);
+    draw_dock_tile(scene, 164.0, "Calc",  186.0, 0.36, 0.86, 0.64);
+    draw_dock_tile(scene, 239.0, "Prefs", 259.0, 0.76, 0.56, 0.96);
+
+    return scene_submit(scene, ren);
+}

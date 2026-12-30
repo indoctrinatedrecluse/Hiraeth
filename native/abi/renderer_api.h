@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define WDE_ABI_VERSION 6u
+#define WDE_ABI_VERSION 7u
 
 /* Opaque handles — C++ owns all native lifetimes, Win32 HWNDs, and COM interfaces. */
 typedef struct WidgetHost     WidgetHost;
@@ -350,6 +350,14 @@ WDE_API int32_t  WDE_CALL wde_state_set_widget(
     int32_t enabled, int32_t flags,
     double opacity, uint32_t granted_caps,
     const uint8_t* monitor_utf8, uint32_t monitor_len);
+WDE_API int32_t  WDE_CALL wde_state_get_user_flags(
+    WidgetHost* host,
+    const uint8_t* id_utf8, uint32_t id_len,
+    uint32_t* out_user_flags);
+WDE_API int32_t  WDE_CALL wde_state_set_user_flags(
+    WidgetHost* host,
+    const uint8_t* id_utf8, uint32_t id_len,
+    uint32_t user_flags);
 
 WDE_API int32_t  WDE_CALL wde_registry_register_builtin(
     WidgetHost* host,

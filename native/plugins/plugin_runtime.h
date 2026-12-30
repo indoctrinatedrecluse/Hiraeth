@@ -88,6 +88,7 @@ struct PluginSceneData {
     int32_t battery_pct = 100, battery_charging = 1, has_battery = 0;
     int32_t net_down_kbps = 0, net_up_kbps = 0;
     bool dark_mode = true;
+    int32_t frame_w = 0, frame_h = 0;  // live window logical size (0 = use manifest width/height)
 };
 
 class PluginManager {

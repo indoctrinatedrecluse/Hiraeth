@@ -469,17 +469,16 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
     cmd_count++;
 
     // Optional declarative custom frame preset (glass | glow | pill | minimal | none).
+    // Dynamically tracks the live resized logical window dimensions when available.
+    const float fw = static_cast<float>(data.frame_w > 0 ? data.frame_w : p->width);
+    const float fh = static_cast<float>(data.frame_h > 0 ? data.frame_h : p->height);
     if (p->frame_style == "glow") {
-        const float fw = static_cast<float>(p->width);
-        const float fh = static_cast<float>(p->height);
         push_u32(out_bytes, WDE_CMD_ROUND_RECT);
         push_f32(out_bytes, 1.0f); push_f32(out_bytes, 1.0f); push_f32(out_bytes, fw - 2.0f); push_f32(out_bytes, fh - 2.0f); push_f32(out_bytes, 16.0f);
         push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f);
         push_f32(out_bytes, 3.0f); push_f32(out_bytes, 0.22f); push_f32(out_bytes, 0.78f); push_f32(out_bytes, 0.94f); push_f32(out_bytes, 0.35f);
         cmd_count++;
     } else if (p->frame_style == "pill") {
-        const float fw = static_cast<float>(p->width);
-        const float fh = static_cast<float>(p->height);
         const float rad = fh * 0.45f;
         push_u32(out_bytes, WDE_CMD_ROUND_RECT);
         push_f32(out_bytes, 2.0f); push_f32(out_bytes, 2.0f); push_f32(out_bytes, fw - 4.0f); push_f32(out_bytes, fh - 4.0f); push_f32(out_bytes, rad);
@@ -487,8 +486,6 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
         push_f32(out_bytes, 1.25f); push_f32(out_bytes, 0.42f); push_f32(out_bytes, 0.72f); push_f32(out_bytes, 0.90f); push_f32(out_bytes, 0.50f);
         cmd_count++;
     } else if (p->frame_style == "minimal") {
-        const float fw = static_cast<float>(p->width);
-        const float fh = static_cast<float>(p->height);
         push_u32(out_bytes, WDE_CMD_ROUND_RECT);
         push_f32(out_bytes, 2.0f); push_f32(out_bytes, 2.0f); push_f32(out_bytes, fw - 4.0f); push_f32(out_bytes, fh - 4.0f); push_f32(out_bytes, 8.0f);
         push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f);

@@ -17,7 +17,9 @@ fn render_sysmon_widget(
     cpu_pct: i32,
     ram_pct: i32,
     ram_used_mb: i32,
-    ram_total_mb: i32
+    ram_total_mb: i32,
+    cpu_display: f64,
+    ram_display: f64
 ) -> i32 {
     scene_reset(scene);
     let _ = scene_clear(scene, 0.0, 0.0, 0.0, 0.0);
@@ -41,7 +43,10 @@ fn render_sysmon_widget(
     let _ = scene_text_utf8(scene, 22.0, 42.0, 14.0, 0.92, 0.96, 1.0, 0.95, cpu_txt as *u8, cpu_txt.length as i32);
     let _ = scene_round_rect(scene, 118.0, 46.0, 178.0, 12.0, 6.0,
         0.14, 0.20, 0.28, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0);
-    let cpu_w: f64 = ((cpu_clamped as f64) / 100.0) * 178.0;
+    let mut cpu_disp_c: f64 = cpu_display;
+    if cpu_disp_c < 0.0 { cpu_disp_c = 0.0; }
+    if cpu_disp_c > 100.0 { cpu_disp_c = 100.0; }
+    let cpu_w: f64 = (cpu_disp_c / 100.0) * 178.0;
     if cpu_w > 4.0 {
         let _ = scene_round_rect(scene, 118.0, 46.0, cpu_w, 12.0, 6.0,
             0.20, 0.75, 0.88, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -55,7 +60,10 @@ fn render_sysmon_widget(
     let _ = scene_text_utf8(scene, 22.0, 74.0, 14.0, 0.92, 0.96, 1.0, 0.95, ram_txt as *u8, ram_txt.length as i32);
     let _ = scene_round_rect(scene, 118.0, 78.0, 178.0, 12.0, 6.0,
         0.14, 0.20, 0.28, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0);
-    let ram_w: f64 = ((ram_clamped as f64) / 100.0) * 178.0;
+    let mut ram_disp_c: f64 = ram_display;
+    if ram_disp_c < 0.0 { ram_disp_c = 0.0; }
+    if ram_disp_c > 100.0 { ram_disp_c = 100.0; }
+    let ram_w: f64 = (ram_disp_c / 100.0) * 178.0;
     if ram_w > 4.0 {
         let _ = scene_round_rect(scene, 118.0, 78.0, ram_w, 12.0, 6.0,
             0.34, 0.82, 0.65, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0);

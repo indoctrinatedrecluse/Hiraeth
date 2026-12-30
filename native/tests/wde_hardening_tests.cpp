@@ -36,7 +36,7 @@ int main() {
     std::printf("=== Hiraeth C++ Hardening & ABI v4 Test Suite ===\n");
 
     // 1. ABI version & null safety
-    check(wde_abi_version() == 6u, "wde_abi_version() == 6");
+    check(wde_abi_version() == 7u, "wde_abi_version() == 7");
     check(wde_host_create(WDE_ADAPTER_LOW_POWER, nullptr) == WDE_ERR_INVALID_ARG, "wde_host_create(null) -> INVALID_ARG");
     check(wde_host_query_caps(nullptr) == 0u, "wde_host_query_caps(null) == 0");
     check(wde_window_create(nullptr, 0, 0, 100, 100, 0, nullptr, 0, nullptr) == WDE_ERR_INVALID_ARG, "wde_window_create(null) -> INVALID_ARG");
@@ -190,17 +190,21 @@ int main() {
     const auto state_file = (std::filesystem::temp_directory_path() / "hiraeth_state_v5_test.cfg").string();
     std::filesystem::remove(state_file);
     const char* wid = "clock";
+    check(wde_state_set_user_flags(host, reinterpret_cast<const uint8_t*>(wid), 5, 2u) == WDE_OK,
+          "wde_state_set_user_flags(clock, 2)");
     check(wde_state_set_widget(host, reinterpret_cast<const uint8_t*>(wid), 5, 111, 222, 1, 19, 0.75, 3,
                                reinterpret_cast<const uint8_t*>("DISPLAY1"), 8) == WDE_OK,
-          "wde_state_set_widget(clock)");
+          "wde_state_set_widget(clock) preserves user_flags");
     check(wde_state_save(host, reinterpret_cast<const uint8_t*>(state_file.c_str()), static_cast<uint32_t>(state_file.size())) == WDE_OK,
           "wde_state_save");
     check(wde_state_load(host, reinterpret_cast<const uint8_t*>(state_file.c_str()), static_cast<uint32_t>(state_file.size())) == WDE_OK,
           "wde_state_load");
-    int32_t sx=0, sy=0, sen=0, sfl=0; double sop=0; uint32_t sgr=0;
+    int32_t sx=0, sy=0, sen=0, sfl=0; double sop=0; uint32_t sgr=0, suf=0;
     check(wde_state_get_widget(host, reinterpret_cast<const uint8_t*>(wid), 5, &sx, &sy, &sen, &sfl, &sop, &sgr) == WDE_OK &&
           sx == 111 && sy == 222 && sen == 1 && sgr == 3,
           "state_store round-trip verified");
+    check(wde_state_get_user_flags(host, reinterpret_cast<const uint8_t*>(wid), 5, &suf) == WDE_OK && suf == 2u,
+          "state_store user_flags round-trip verified");
     std::filesystem::remove(state_file);
 
     check(wde_window_clear_hit_zones(win) == WDE_OK &&

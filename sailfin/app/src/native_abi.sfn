@@ -39,6 +39,10 @@ extern fn wde_window_set_snap_enabled(host: *u8, enabled: i32) -> i32;
 extern fn wde_window_clear_menu_items(win: *u8) -> i32;
 extern fn wde_window_add_menu_item(win: *u8, item_id: i32, label_utf8: *u8, label_len: i32, checked: i32) -> i32;
 extern fn wde_window_set_hit_mask(win: *u8, mask: *u8, w: i32, h: i32) -> i32;
+extern fn wde_window_clear_hit_zones(win: *u8) -> i32;
+extern fn wde_window_add_hit_zone(
+    win: *u8, zone_id: i32, lx: i32, ly: i32, lw: i32, lh: i32, kind: i32
+) -> i32;
 extern fn wde_window_update_click_through(win: *u8) -> i32;
 extern fn wde_window_is_visible(win: *u8) -> i32;
 extern fn wde_host_poll_event(
@@ -103,6 +107,7 @@ extern fn wde_sys_get_metrics(
 extern fn wde_sys_get_battery(out_pct: *i32, out_charging: *i32, out_has_bat: *i32) -> i32;
 extern fn wde_sys_get_network_kbps(out_down: *i32, out_up: *i32) -> i32;
 extern fn wde_sys_is_dark_mode() -> i32;
+extern fn wde_sys_open_shell_utf8(target_utf8: *u8, len: i32) -> i32;
 extern fn wde_sys_get_autostart() -> i32;
 extern fn wde_sys_set_autostart(enabled: i32) -> i32;
 extern fn wde_sys_acquire_single_instance() -> i32;
@@ -129,6 +134,8 @@ extern fn wde_tray_init(host: *u8, tooltip_utf8: *u8, tooltip_len: i32) -> i32;
 extern fn wde_tray_shutdown(host: *u8) -> void;
 extern fn wde_state_load(host: *u8, path_utf8: *u8, path_len: i32) -> i32;
 extern fn wde_state_save(host: *u8, path_utf8: *u8, path_len: i32) -> i32;
+extern fn wde_state_get_user_flags(host: *u8, id_utf8: *u8, id_len: i32, out_user_flags: *i32) -> i32;
+extern fn wde_state_set_user_flags(host: *u8, id_utf8: *u8, id_len: i32, user_flags: i32) -> i32;
 extern fn wde_registry_register_builtin(
     host: *u8, id_utf8: *u8, id_len: i32, name_utf8: *u8, name_len: i32,
     win: *u8, ren: *u8, default_x: i32, default_y: i32
@@ -182,6 +189,10 @@ fn window_add_menu_item(win: *u8, item_id: i32, label: *u8, len: i32, checked: i
     return wde_window_add_menu_item(win, item_id, label, len, checked);
 }
 fn window_set_hit_mask(win: *u8, mask: *u8, w: i32, h: i32) -> i32 { return wde_window_set_hit_mask(win, mask, w, h); }
+fn window_clear_hit_zones(win: *u8) -> i32 { return wde_window_clear_hit_zones(win); }
+fn window_add_hit_zone(win: *u8, zone_id: i32, lx: i32, ly: i32, lw: i32, lh: i32, kind: i32) -> i32 {
+    return wde_window_add_hit_zone(win, zone_id, lx, ly, lw, lh, kind);
+}
 fn window_update_click_through(win: *u8) -> i32 { return wde_window_update_click_through(win); }
 fn host_poll_event(host: *u8, out_kind: *i32, out_window_id: *i64, out_a: *i32, out_b: *i32, out_c: *i32, out_d: *i32) -> i32 {
     return wde_host_poll_event(host, out_kind, out_window_id, out_a, out_b, out_c, out_d);
@@ -236,6 +247,7 @@ fn sys_get_network_kbps(out_down: *i32, out_up: *i32) -> i32 {
     return wde_sys_get_network_kbps(out_down, out_up);
 }
 fn sys_is_dark_mode() -> i32 { return wde_sys_is_dark_mode(); }
+fn sys_open_shell_utf8(target_utf8: *u8, len: i32) -> i32 { return wde_sys_open_shell_utf8(target_utf8, len); }
 fn sys_get_autostart() -> i32 { return wde_sys_get_autostart(); }
 fn sys_set_autostart(enabled: i32) -> i32 { return wde_sys_set_autostart(enabled); }
 fn sys_acquire_single_instance() -> i32 { return wde_sys_acquire_single_instance(); }
@@ -268,6 +280,12 @@ fn tray_init(host: *u8, tip: *u8, tip_len: i32) -> i32 { return wde_tray_init(ho
 fn tray_shutdown(host: *u8) -> void { wde_tray_shutdown(host); }
 fn state_load(host: *u8, path: *u8, len: i32) -> i32 { return wde_state_load(host, path, len); }
 fn state_save(host: *u8, path: *u8, len: i32) -> i32 { return wde_state_save(host, path, len); }
+fn state_get_user_flags(host: *u8, id: *u8, id_len: i32, out_flags: *i32) -> i32 {
+    return wde_state_get_user_flags(host, id, id_len, out_flags);
+}
+fn state_set_user_flags(host: *u8, id: *u8, id_len: i32, flags: i32) -> i32 {
+    return wde_state_set_user_flags(host, id, id_len, flags);
+}
 fn registry_register_builtin(host: *u8, id: *u8, id_len: i32, name: *u8, name_len: i32, win: *u8, ren: *u8, dx: i32, dy: i32) -> i32 {
     return wde_registry_register_builtin(host, id, id_len, name, name_len, win, ren, dx, dy);
 }

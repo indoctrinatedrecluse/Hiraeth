@@ -84,6 +84,7 @@ bool StateStore::load(const std::string& path_utf8) {
         else if (key == "flags") { cur->flags = parse_u32(val, cur->flags); cur->has_flags = true; }
         else if (key == "opacity") { cur->opacity = std::clamp(parse_f32(val, 1.0f), 0.1f, 1.0f); }
         else if (key == "granted_caps") { cur->granted_caps = parse_u32(val, 0u); cur->has_grants = true; }
+        else if (key == "user_flags") { cur->user_flags = parse_u32(val, 0u); cur->has_user_flags = true; }
         else if (key == "monitor_id") { cur->monitor_id = val; }
     }
     return true;
@@ -113,6 +114,7 @@ bool StateStore::save(const std::string& path_utf8) const {
         oss << "flags=" << e.flags << "\n";
         oss << "opacity=" << e.opacity << "\n";
         if (e.has_grants) oss << "granted_caps=" << e.granted_caps << "\n";
+        if (e.has_user_flags) oss << "user_flags=" << e.user_flags << "\n";
         if (!e.monitor_id.empty()) oss << "monitor_id=" << e.monitor_id << "\n";
     }
     const std::string out = oss.str();

@@ -120,7 +120,7 @@ bool build_manager_panel_scene(
     em.ring(26.0f, 26.0f, 8.0f, 2.5f, 0.0f, 290.0f, 0.24f, 0.80f, 0.92f, 0.95f);
     em.text(44.0f, 16.0f, 14.0f, 0.94f, 0.97f, 1.0f, 0.98f, "HIRAETH WIDGET MANAGER");
     em.text(280.0f, 19.0f, 10.0f, 0.58f, 0.72f, 0.86f, 0.85f,
-            std::to_string(entries.size()) + " widgets  •  ABI v6");
+            std::to_string(entries.size()) + " widgets  •  ABI v7");
 
     // Close button ('X').
     em.round_rect(static_cast<float>(panel_w - 42), 12.0f, 28.0f, 26.0f, 7.0f,

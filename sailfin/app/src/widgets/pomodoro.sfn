@@ -1,0 +1,121 @@
+// sailfin/app/src/widgets/pomodoro.sfn
+// Interactive Pomodoro Focus Timer widget with clickable Start/Pause, Reset, and Mode buttons.
+
+import { int_to_string } from "sfn/strings";
+import {
+    scene_reset,
+    scene_clear,
+    scene_round_rect,
+    scene_grad_rect,
+    scene_circle_ring,
+    scene_text_utf8,
+    scene_submit,
+    window_clear_hit_zones,
+    window_add_hit_zone
+} from "../native_abi";
+
+fn pomo_pad2(v: i32) -> string {
+    let s: string = int_to_string(v as i64);
+    if v < 10 { return "0" + s; }
+    return s;
+}
+
+fn configure_pomodoro_hit_zones(win: *u8) {
+    let _ = window_clear_hit_zones(win);
+    // WDE_ZONE_BUTTON = 0
+    let _ = window_add_hit_zone(win, 8001, 112, 86, 56, 26, 0);  // Start / Pause
+    let _ = window_add_hit_zone(win, 8002, 173, 86, 46, 26, 0);  // Reset
+    let _ = window_add_hit_zone(win, 8003, 224, 86, 40, 26, 0);  // Switch Focus / Break
+}
+
+fn render_pomodoro_widget(
+    scene: *u8,
+    ren: *u8,
+    remain_sec: i32,
+    total_sec: i32,
+    running: boolean,
+    is_break: boolean
+) -> i32 {
+    scene_reset(scene);
+    let _ = scene_clear(scene, 0.0, 0.0, 0.0, 0.0);
+
+    // Accent palette switches cleanly between Focus (cyan) and Break (emerald).
+    let mut ar: f64 = 0.22;
+    let mut ag: f64 = 0.80;
+    let mut ab: f64 = 0.94;
+    let mut hdr: string = "FOCUS TIMER";
+    let mut inner_lbl: string = "25m";
+    let mut mode_btn: string = "BRK";
+    if is_break {
+        ar = 0.34; ag = 0.86; ab = 0.64;
+        hdr = "SHORT BREAK";
+        inner_lbl = "5m";
+        mode_btn = "FOC";
+    }
+
+    // Card (280 x 136 logical px).
+    let _ = scene_grad_rect(scene, 6.0, 6.0, 268.0, 124.0, 16.0,
+        0.072, 0.108, 0.168, 0.86,
+        0.042, 0.064, 0.104, 0.90);
+    let _ = scene_round_rect(scene, 6.0, 6.0, 268.0, 124.0, 16.0,
+        0.0, 0.0, 0.0, 0.0,
+        1.25, ar, ag, ab, 0.45);
+
+    // Circular progress ring (left side).
+    let cx: f64 = 60.0;
+    let cy: f64 = 68.0;
+    let _ = scene_circle_ring(scene, cx, cy, 35.0, 4.5, 0.0, 360.0, 0.16, 0.22, 0.32, 0.78);
+    let mut frac: f64 = 0.0;
+    if total_sec > 0 {
+        frac = ((total_sec - remain_sec) as f64) / (total_sec as f64);
+    }
+    if frac < 0.0 { frac = 0.0; }
+    if frac > 1.0 { frac = 1.0; }
+    let sweep: f64 = frac * 360.0;
+    if sweep > 0.5 {
+        let _ = scene_circle_ring(scene, cx, cy, 35.0, 4.5, 0.0, sweep, ar, ag, ab, 0.96);
+    } else {
+        // Subtle marker arc at 12 o'clock when freshly reset.
+        let _ = scene_circle_ring(scene, cx, cy, 35.0, 4.5, 0.0, 6.0, ar, ag, ab, 0.75);
+    }
+
+    let mut state_lbl: string = inner_lbl;
+    if running { state_lbl = "RUN"; }
+    let _ = scene_text_utf8(scene, 47.0, 60.0, 12.0, 0.92, 0.96, 1.0, 0.92, state_lbl as *u8, state_lbl.length as i32);
+
+    // Header + MM:SS readout.
+    let mut safe_rem: i32 = remain_sec;
+    if safe_rem < 0 { safe_rem = 0; }
+    let mins: i32 = safe_rem / 60;
+    let secs: i32 = safe_rem % 60;
+    let time_str: string = pomo_pad2(mins) + ":" + pomo_pad2(secs);
+
+    let _ = scene_text_utf8(scene, 114.0, 20.0, 10.5, ar, ag, ab, 0.92, hdr as *u8, hdr.length as i32);
+    let _ = scene_text_utf8(scene, 112.0, 38.0, 30.0, 0.95, 0.98, 1.0, 0.98, time_str as *u8, time_str.length as i32);
+
+    // Button 1: Start / Pause (zone 8001).
+    let mut run_lbl: string = "START";
+    let mut br: f64 = 0.16;
+    let mut bg: f64 = 0.44;
+    let mut bb: f64 = 0.56;
+    if running {
+        run_lbl = "PAUSE";
+        br = 0.58; bg = 0.36; bb = 0.14;
+    }
+    let _ = scene_round_rect(scene, 112.0, 86.0, 56.0, 26.0, 7.0,
+        br, bg, bb, 0.92, 1.0, 0.55, 0.72, 0.85, 0.32);
+    let _ = scene_text_utf8(scene, 121.0, 92.0, 10.0, 0.96, 0.98, 1.0, 0.96, run_lbl as *u8, run_lbl.length as i32);
+
+    // Button 2: Reset (zone 8002).
+    let rst_lbl: string = "RESET";
+    let _ = scene_round_rect(scene, 173.0, 86.0, 46.0, 26.0, 7.0,
+        0.16, 0.22, 0.32, 0.90, 1.0, 0.45, 0.56, 0.70, 0.30);
+    let _ = scene_text_utf8(scene, 180.0, 92.0, 9.5, 0.90, 0.94, 0.98, 0.94, rst_lbl as *u8, rst_lbl.length as i32);
+
+    // Button 3: Switch Mode (zone 8003).
+    let _ = scene_round_rect(scene, 224.0, 86.0, 40.0, 26.0, 7.0,
+        0.14, 0.24, 0.34, 0.90, 1.0, ar, ag, ab, 0.45);
+    let _ = scene_text_utf8(scene, 232.0, 92.0, 9.5, 0.92, 0.96, 1.0, 0.94, mode_btn as *u8, mode_btn.length as i32);
+
+    return scene_submit(scene, ren);
+}

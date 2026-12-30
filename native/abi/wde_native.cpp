@@ -1017,6 +1017,10 @@ WDE_API int32_t WDE_CALL wde_plugin_render(WidgetHost* host, int32_t index, Widg
         wde::sys_get_battery(data.battery_pct, data.battery_charging, data.has_battery);
         wde::sys_get_network_kbps(data.net_down_kbps, data.net_up_kbps);
         data.dark_mode = wde::sys_is_dark_mode();
+        if (ren->window) {
+            data.frame_w = ren->window->win.logical_width;
+            data.frame_h = ren->window->win.logical_height;
+        }
 
         std::vector<uint8_t> bytes;
         if (!host->plugins.build_scene_bytes(index, data, bytes)) {
@@ -1057,6 +1061,10 @@ void save_entry_to_store(WidgetHost* host, const wde::ManagedWidgetEntry& e) {
     st.has_flags = true;
     st.opacity = e.window->win.opacity;
     st.monitor_id = wde::get_window_monitor_id(e.window->win.hwnd);
+    if (const auto* prev = host->state_store.get(e.id)) {
+        st.user_flags = prev->user_flags;
+        st.has_user_flags = prev->has_user_flags;
+    }
     if (e.is_plugin && e.plugin_index >= 0) {
         if (const auto* pm = host->plugins.get(e.plugin_index)) {
             st.granted_caps = pm->granted_caps;
@@ -1157,6 +1165,43 @@ WDE_API int32_t WDE_CALL wde_state_set_widget(
     st.opacity = std::clamp(static_cast<float>(opacity), 0.1f, 1.0f);
     st.granted_caps = granted_caps; st.has_grants = true;
     if (monitor_utf8 && monitor_len > 0) st.monitor_id.assign(reinterpret_cast<const char*>(monitor_utf8), monitor_len);
+    if (const auto* prev = host->state_store.get(st.id)) {
+        st.user_flags = prev->user_flags;
+        st.has_user_flags = prev->has_user_flags;
+    }
+    host->state_store.set(st);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_state_get_user_flags(
+    WidgetHost* host,
+    const uint8_t* id_utf8, uint32_t id_len,
+    uint32_t* out_user_flags) {
+    if (!host || !id_utf8 || id_len == 0 || !out_user_flags) return WDE_ERR_INVALID_ARG;
+    std::string id(reinterpret_cast<const char*>(id_utf8), id_len);
+    const auto* st = host->state_store.get(id);
+    if (!st || !st->has_user_flags) {
+        *out_user_flags = 0u;
+        return WDE_STATUS_NO_EVENT;
+    }
+    *out_user_flags = st->user_flags;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_state_set_user_flags(
+    WidgetHost* host,
+    const uint8_t* id_utf8, uint32_t id_len,
+    uint32_t user_flags) {
+    if (!host || !id_utf8 || id_len == 0) return WDE_ERR_INVALID_ARG;
+    std::string id(reinterpret_cast<const char*>(id_utf8), id_len);
+    wde::WidgetSavedState st{};
+    if (const auto* prev = host->state_store.get(id)) {
+        st = *prev;
+    } else {
+        st.id = id;
+    }
+    st.user_flags = user_flags;
+    st.has_user_flags = true;
     host->state_store.set(st);
     return WDE_OK;
 }
@@ -1352,10 +1397,16 @@ WDE_API int32_t WDE_CALL wde_registry_handle_window_event(
         if (!e.window || e.window->win.id != win_id) continue;
         if (kind == WDE_EVENT_RESIZE && e.renderer) {
             wde_renderer_resize(e.renderer, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<double>(c) / 100.0);
+            if (e.is_plugin && e.enabled && wde_plugin_render(host, e.plugin_index, e.renderer) == WDE_OK) {
+                wde_renderer_present(e.renderer, 0);
+            }
             return 1;
         }
         if (kind == WDE_EVENT_DPI_CHANGED && e.renderer) {
             wde_renderer_resize(e.renderer, static_cast<uint32_t>(b), static_cast<uint32_t>(c), static_cast<double>(a) / 100.0);
+            if (e.is_plugin && e.enabled && wde_plugin_render(host, e.plugin_index, e.renderer) == WDE_OK) {
+                wde_renderer_present(e.renderer, 0);
+            }
             return 1;
         }
         if (kind == WDE_EVENT_MOVED) {
