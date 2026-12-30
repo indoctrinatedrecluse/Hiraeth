@@ -1,0 +1,494 @@
+// sailfin/app/src/main.sfn
+// Hiraeth — Unified Widget Registry + D3D12 + DirectComposition + Manager Panel Host (ABI v5).
+//
+// Modes:
+//   hiraeth.exe              Launch widgets + system tray (Ctrl+Alt+Shift+M opens Manager Panel)
+//   hiraeth.exe --manager    Launch with Widget Manager Panel open immediately
+//   hiraeth.exe --self-test  Run automated verification suite and exit
+
+import { int_to_string } from "sfn/strings";
+import {
+    alloc_bytes,
+    free_bytes,
+    abi_version,
+    host_create,
+    host_query_caps,
+    host_pump_messages,
+    host_get_adapter_name_utf8,
+    host_is_warp,
+    host_get_debug_error_count,
+    host_pop_log_utf8,
+    last_error_utf8,
+    host_destroy,
+    window_create,
+    window_get_bounds,
+    window_get_dpi_percent,
+    host_poll_event,
+    window_destroy,
+    renderer_attach,
+    renderer_resize,
+    renderer_present,
+    renderer_get_stats,
+    renderer_simulate_device_loss,
+    renderer_recover_device,
+    renderer_destroy,
+    scene_create,
+    scene_destroy,
+    sys_get_local_time,
+    sys_get_metrics,
+    sys_monotonic_ms,
+    sys_sleep_ms,
+    sys_get_arg_count,
+    sys_get_arg_utf8,
+    sys_get_exe_dir_utf8,
+    sys_get_state_path_utf8,
+    plugins_count,
+    plugin_get_info_utf8,
+    plugin_get_denied_count,
+    plugin_check_hot_reload,
+    tray_init,
+    tray_shutdown,
+    state_load,
+    state_save,
+    registry_register_builtin,
+    registry_sync_plugins,
+    registry_count,
+    registry_tick_and_render,
+    registry_handle_window_event,
+    manager_create,
+    manager_set_visible,
+    manager_is_visible,
+    manager_render,
+    manager_handle_zone_click,
+    manager_destroy
+} from "./native_abi";
+import { render_clock_widget } from "./widgets/clock";
+import { render_sysmon_widget } from "./widgets/sysmon";
+import { render_status_widget } from "./widgets/status";
+
+extern fn sfn_str_from_byte(b: i64) -> *u8;
+extern fn sfn_str_read_byte(s: *u8, idx: i64) -> i64;
+
+fn buf_to_string(buf: *u8, len: i32) -> string {
+    let mut out: string = "";
+    let mut i: i32 = 0;
+    loop {
+        if i >= len { break; }
+        let b: i64 = sfn_str_read_byte(buf, i as i64);
+        if b == 0 { break; }
+        out = out + (sfn_str_from_byte(b) as string);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn get_last_error(host: *u8) -> string {
+    let buf: *u8 = alloc_bytes(512);
+    let len_slot: *u8 = alloc_bytes(4);
+    let _ = last_error_utf8(host, buf, 512, len_slot as *i32);
+    let msg: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
+    free_bytes(len_slot);
+    free_bytes(buf);
+    return msg;
+}
+
+fn get_adapter_name(host: *u8) -> string {
+    let buf: *u8 = alloc_bytes(256);
+    let len_slot: *u8 = alloc_bytes(4);
+    let _ = host_get_adapter_name_utf8(host, buf, 256, len_slot as *i32);
+    let name: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
+    free_bytes(len_slot);
+    free_bytes(buf);
+    return name;
+}
+
+fn get_state_path() -> string {
+    let buf: *u8 = alloc_bytes(512);
+    let len_slot: *u8 = alloc_bytes(4);
+    let _ = sys_get_state_path_utf8(buf, 512, len_slot as *i32);
+    let path: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
+    free_bytes(len_slot);
+    free_bytes(buf);
+    return path;
+}
+
+fn get_exe_dir() -> string {
+    let buf: *u8 = alloc_bytes(512);
+    let len_slot: *u8 = alloc_bytes(4);
+    let _ = sys_get_exe_dir_utf8(buf, 512, len_slot as *i32);
+    let dir: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
+    free_bytes(len_slot);
+    free_bytes(buf);
+    return dir;
+}
+
+fn has_arg(target: string) -> boolean {
+    let argc: i32 = sys_get_arg_count();
+    let buf: *u8 = alloc_bytes(256);
+    let len_slot: *u8 = alloc_bytes(4);
+    let mut i: i32 = 1;
+    let mut found: boolean = false;
+    loop {
+        if i >= argc { break; }
+        if sys_get_arg_utf8(i, buf, 256, len_slot as *i32) == 0 {
+            if buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot)) == target {
+                found = true;
+                break;
+            }
+        }
+        i = i + 1;
+    }
+    free_bytes(len_slot);
+    free_bytes(buf);
+    return found;
+}
+
+fn assert_ok(label: string, rc: i32, host: *u8) -> boolean ![io] {
+    if rc == 0 {
+        print.info("  [OK] " + label);
+        return true;
+    }
+    print.err("  [FAIL] " + label + " rc=" + int_to_string(rc as i64) + " err=" + get_last_error(host));
+    return false;
+}
+
+fn drain_logs(host: *u8) -> i32 ![io] {
+    let lvl_p: *u8 = alloc_bytes(4);
+    let len_p: *u8 = alloc_bytes(4);
+    let buf: *u8 = alloc_bytes(512);
+    let mut count: i32 = 0;
+    loop {
+        if host_pop_log_utf8(host, lvl_p as *i32, buf, 512, len_p as *i32) != 0 { break; }
+        print("  [native-log] " + buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_p)));
+        count = count + 1;
+    }
+    free_bytes(buf);
+    free_bytes(len_p);
+    free_bytes(lvl_p);
+    return count;
+}
+
+fn main() -> i32 ![io] {
+    let self_test: boolean = has_arg("--self-test");
+    let open_mgr: boolean = has_arg("--manager");
+
+    if self_test {
+        print("=== Hiraeth Unified Registry & Manager Panel Self-Test (ABI v5) ===");
+    } else {
+        print("=== Hiraeth Desktop Widget Engine (ABI v5) ===");
+    }
+
+    let abi_v: i32 = abi_version();
+    if abi_v != 5 {
+        print.err("Expected ABI version 5, got " + int_to_string(abi_v as i64));
+        return 1;
+    }
+
+    let ptr_slot: *u8 = alloc_bytes(8);
+    if host_create(1, ptr_slot as **u8) != 0 {
+        print.err("host_create failed: " + get_last_error(0 as *u8));
+        free_bytes(ptr_slot);
+        return 2;
+    }
+    let host: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+    let adapter: string = get_adapter_name(host);
+    print("Adapter: " + adapter + " (warp=" + int_to_string(host_is_warp(host) as i64) + ", caps=" + int_to_string(host_query_caps(host) as i64) + ")");
+
+    // Load unified per-ID state store before registering widgets.
+    let state_path: string = get_state_path();
+    let _ = state_load(host, state_path as *u8, state_path.length as i32);
+
+    if !assert_ok("scene_create", scene_create(ptr_slot as **u8), host) {
+        host_destroy(host);
+        free_bytes(ptr_slot);
+        return 3;
+    }
+    let scene: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+
+    // Create 3 built-in widgets (TRANSPARENT | DESKTOP_ZORDER | DRAGGABLE = 19).
+    let win_flags: i32 = 19;
+    let t_clock: string = "Hiraeth Clock";
+    let t_sysmon: string = "Hiraeth Metrics";
+    let t_status: string = "Hiraeth Status";
+
+    if !assert_ok("window_create(Clock)", window_create(host, 40, 40, 320, 148, win_flags, t_clock as *u8, t_clock.length as i32, ptr_slot as **u8), host) { return 4; }
+    let win_clock: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+    if !assert_ok("renderer_attach(Clock)", renderer_attach(host, win_clock, ptr_slot as **u8), host) { return 5; }
+    let ren_clock: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+
+    if !assert_ok("window_create(SysMon)", window_create(host, 40, 280, 320, 132, win_flags, t_sysmon as *u8, t_sysmon.length as i32, ptr_slot as **u8), host) { return 6; }
+    let win_sysmon: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+    if !assert_ok("renderer_attach(SysMon)", renderer_attach(host, win_sysmon, ptr_slot as **u8), host) { return 7; }
+    let ren_sysmon: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+
+    if !assert_ok("window_create(Status)", window_create(host, 40, 496, 320, 110, win_flags, t_status as *u8, t_status.length as i32, ptr_slot as **u8), host) { return 8; }
+    let win_status: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+    if !assert_ok("renderer_attach(Status)", renderer_attach(host, win_status, ptr_slot as **u8), host) { return 9; }
+    let ren_status: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+
+    // Register built-ins into the unified per-ID registry (restores saved pos/opacity/flags/enabled).
+    let id_c: string = "clock";  let nm_c: string = "System Clock";
+    let id_s: string = "sysmon"; let nm_s: string = "System Metrics";
+    let id_d: string = "status"; let nm_d: string = "Host Diagnostics";
+    let _ = registry_register_builtin(host, id_c as *u8, id_c.length as i32, nm_c as *u8, nm_c.length as i32, win_clock, ren_clock, 40, 40);
+    let _ = registry_register_builtin(host, id_s as *u8, id_s.length as i32, nm_s as *u8, nm_s.length as i32, win_sysmon, ren_sysmon, 40, 280);
+    let _ = registry_register_builtin(host, id_d as *u8, id_d.length as i32, nm_d as *u8, nm_d.length as i32, win_status, ren_status, 40, 496);
+
+    // Dynamically discover & spawn ALL plugins (no hardcoded plugin slot limit!).
+    let exe_dir: string = get_exe_dir();
+    let mut plugins_dir: string = exe_dir + "\\..\\..\\plugins";
+    let mut plug_count: i32 = registry_sync_plugins(host, plugins_dir as *u8, plugins_dir.length as i32);
+    if plug_count <= 0 {
+        plugins_dir = exe_dir + "\\plugins";
+        plug_count = registry_sync_plugins(host, plugins_dir as *u8, plugins_dir.length as i32);
+    }
+    let reg_total: i32 = registry_count(host);
+    print("Unified registry total: " + int_to_string(reg_total as i64) + " (" + int_to_string(plug_count as i64) + " plugin(s) from " + plugins_dir + ")");
+
+    // Create dogfooded D3D12 Widget Manager Panel + System Tray icon.
+    let tip: string = "Hiraeth Widget Engine";
+    let _ = tray_init(host, tip as *u8, tip.length as i32);
+    if !assert_ok("manager_create", manager_create(host), host) { return 10; }
+    if open_mgr {
+        let _ = manager_set_visible(host, 1);
+    }
+
+    // Out-param scratch slots.
+    let yr_p: *u8 = alloc_bytes(4); let mo_p: *u8 = alloc_bytes(4); let dy_p: *u8 = alloc_bytes(4);
+    let hr_p: *u8 = alloc_bytes(4); let mn_p: *u8 = alloc_bytes(4); let sc_p: *u8 = alloc_bytes(4); let ms_p: *u8 = alloc_bytes(4);
+    let cpu_p: *u8 = alloc_bytes(4); let rmp_p: *u8 = alloc_bytes(4); let rmu_p: *u8 = alloc_bytes(4); let rmt_p: *u8 = alloc_bytes(4);
+    let st_pres: *u8 = alloc_bytes(4); let st_draw: *u8 = alloc_bytes(4); let st_gly: *u8 = alloc_bytes(4); let st_upl: *u8 = alloc_bytes(4);
+    let ev_k: *u8 = alloc_bytes(4); let ev_w: *u8 = alloc_bytes(8);
+    let ev_a: *u8 = alloc_bytes(4); let ev_b: *u8 = alloc_bytes(4); let ev_c: *u8 = alloc_bytes(4); let ev_d: *u8 = alloc_bytes(4);
+
+    // Initial render for built-ins + all dynamic plugins.
+    let _ = sys_get_metrics(cpu_p as *i32, rmp_p as *i32, rmu_p as *i32, rmt_p as *i32);
+    let _ = sys_get_local_time(yr_p as *i32, mo_p as *i32, dy_p as *i32, hr_p as *i32, mn_p as *i32, sc_p as *i32, ms_p as *i32);
+    let dpi0: i32 = window_get_dpi_percent(win_clock);
+
+    let _ = render_clock_widget(scene, ren_clock,
+        sailfin_intrinsic_pointer_read_i32(yr_p), sailfin_intrinsic_pointer_read_i32(mo_p), sailfin_intrinsic_pointer_read_i32(dy_p),
+        sailfin_intrinsic_pointer_read_i32(hr_p), sailfin_intrinsic_pointer_read_i32(mn_p), sailfin_intrinsic_pointer_read_i32(sc_p));
+    let _ = renderer_present(ren_clock, 0);
+
+    let _ = render_sysmon_widget(scene, ren_sysmon,
+        sailfin_intrinsic_pointer_read_i32(cpu_p), sailfin_intrinsic_pointer_read_i32(rmp_p),
+        sailfin_intrinsic_pointer_read_i32(rmu_p), sailfin_intrinsic_pointer_read_i32(rmt_p));
+    let _ = renderer_present(ren_sysmon, 0);
+
+    let _ = renderer_get_stats(ren_clock, st_pres as *i32, st_draw as *i32, st_gly as *i32, st_upl as *i32);
+    let _ = render_status_widget(scene, ren_status, adapter, dpi0,
+        sailfin_intrinsic_pointer_read_i32(st_pres), sailfin_intrinsic_pointer_read_i32(st_gly),
+        host_get_debug_error_count(host));
+    let _ = renderer_present(ren_status, 0);
+
+    let rendered_plugins: i32 = registry_tick_and_render(host);
+    print("Plugins rendered via unified registry: " + int_to_string(rendered_plugins as i64));
+
+    let mut exit_code: i32 = 0;
+
+    if self_test {
+        let _ = host_pump_messages(host);
+
+        // Verify DPI-scaled physical size on Clock HWND.
+        let bx: *u8 = alloc_bytes(4); let by: *u8 = alloc_bytes(4);
+        let bw: *u8 = alloc_bytes(4); let bh: *u8 = alloc_bytes(4);
+        let _ = window_get_bounds(win_clock, bx as *i32, by as *i32, bw as *i32, bh as *i32);
+        let phys_w: i32 = sailfin_intrinsic_pointer_read_i32(bw);
+        let phys_h: i32 = sailfin_intrinsic_pointer_read_i32(bh);
+        let exp_w: i32 = (320 * dpi0 + 50) / 100;
+        let exp_h: i32 = (148 * dpi0 + 50) / 100;
+        free_bytes(bh); free_bytes(bw); free_bytes(by); free_bytes(bx);
+        if phys_w != exp_w || phys_h != exp_h {
+            print.err("  [FAIL] DPI size mismatch: " + int_to_string(phys_w as i64) + "x" + int_to_string(phys_h as i64));
+            exit_code = 11;
+        } else {
+            print.info("  [OK] Clock HWND physical size " + int_to_string(phys_w as i64) + "x" + int_to_string(phys_h as i64) + " @ " + int_to_string(dpi0 as i64) + "% DPI");
+        }
+
+        // Verify unified registry count (3 built-ins + >=2 plugins).
+        if reg_total < 5 || rendered_plugins < 2 {
+            print.err("  [FAIL] Expected >=5 registry widgets & >=2 rendered plugins");
+            exit_code = 12;
+        } else {
+            print.info("  [OK] Unified dynamic widget registry active (zero hardcoded plugin limit)");
+        }
+
+        // Verify Manager Panel render + interactive zone toggle + hide.
+        let _ = manager_set_visible(host, 1);
+        if manager_is_visible(host) != 1 || manager_render(host) != 0 {
+            print.err("  [FAIL] Manager Panel failed to show/render");
+            exit_code = 13;
+        } else {
+            print.info("  [OK] Dogfooded D3D12 Widget Manager Panel rendered");
+        }
+        // Toggle widget 0 opacity & close panel via zone click.
+        let _ = manager_handle_zone_click(host, 1003);
+        let _ = manager_handle_zone_click(host, 1003);
+        let _ = manager_handle_zone_click(host, 1003);
+        let _ = manager_handle_zone_click(host, 100);
+        if manager_is_visible(host) != 0 {
+            print.err("  [FAIL] Manager close zone did not hide panel");
+            exit_code = 14;
+        } else {
+            print.info("  [OK] Manager Panel interactive hit zones verified");
+        }
+
+        // Verify capability enforcement across discovered plugins.
+        let mut total_denied: i32 = 0;
+        let mut pi: i32 = 0;
+        let info_buf: *u8 = alloc_bytes(512);
+        let info_len: *u8 = alloc_bytes(4);
+        loop {
+            if pi >= plugins_count(host) { break; }
+            total_denied = total_denied + plugin_get_denied_count(host, pi);
+            let _ = plugin_get_info_utf8(host, pi, info_buf, 512, info_len as *i32);
+            print("  plugin[" + int_to_string(pi as i64) + "]: " + buf_to_string(info_buf, sailfin_intrinsic_pointer_read_i32(info_len)));
+            pi = pi + 1;
+        }
+        free_bytes(info_len); free_bytes(info_buf);
+        if total_denied < 1 {
+            print.err("  [FAIL] Expected runtime capability denial on ungranted network token");
+            exit_code = 15;
+        } else {
+            print.info("  [OK] Capability enforcement verified (denied=" + int_to_string(total_denied as i64) + ")");
+        }
+
+        // Dirty-only present check (flush opacity toggle change first, then assert 0 idle presents).
+        let _ = renderer_present(ren_clock, 0);
+        let _ = renderer_get_stats(ren_clock, st_pres as *i32, st_draw as *i32, st_gly as *i32, st_upl as *i32);
+        let p0: i32 = sailfin_intrinsic_pointer_read_i32(st_pres);
+        let _ = renderer_present(ren_clock, 0);
+        let _ = renderer_get_stats(ren_clock, st_pres as *i32, st_draw as *i32, st_gly as *i32, st_upl as *i32);
+        if sailfin_intrinsic_pointer_read_i32(st_pres) != p0 {
+            print.err("  [FAIL] Idle present incremented count");
+            exit_code = 16;
+        } else {
+            print.info("  [OK] Dirty-only presentation verified (0 idle GPU presents)");
+        }
+
+        // Device-loss recovery check.
+        let _ = renderer_simulate_device_loss(host);
+        let _ = render_clock_widget(scene, ren_clock, 2026, 12, 31, 0, 35, 0);
+        let lost_rc: i32 = renderer_present(ren_clock, 0);
+        if lost_rc != -5 {
+            print.err("  [FAIL] Expected WDE_ERR_DEVICE_LOST (-5)");
+            exit_code = 17;
+        } else if !assert_ok("renderer_recover_device", renderer_recover_device(host), host) {
+            exit_code = 18;
+        } else {
+            let _ = registry_tick_and_render(host);
+            print.info("  [OK] All built-in + plugin widgets recovered after device loss");
+        }
+
+        // Save unified per-ID state store.
+        if !assert_ok("state_save (" + state_path + ")", state_save(host, state_path as *u8, state_path.length as i32), host) {
+            exit_code = 19;
+        }
+
+        // D3D12 debug layer errors == 0.
+        if host_get_debug_error_count(host) != 0 {
+            print.err("  [FAIL] D3D12 debug layer reported errors");
+            exit_code = 20;
+        } else {
+            print.info("  [OK] D3D12 debug layer errors = 0");
+        }
+
+        let log_n: i32 = drain_logs(host);
+        print.info("  [OK] LogRing drained (" + int_to_string(log_n as i64) + " entries)");
+        if exit_code == 0 {
+            print("=== ABI v5 UNIFIED REGISTRY & MANAGER PANEL SELF-TEST PASSED ===");
+        }
+    } else {
+        print("Running unified widget host + System Tray (Ctrl+Alt+Shift+M = Manager, Ctrl+Alt+Shift+R = Reset Click-Through)...");
+        print("State file: " + state_path);
+
+        let mut running: boolean = true;
+        let mut last_sec: i32 = -1;
+        let mut last_tick_ms: i64 = sys_monotonic_ms();
+
+        loop {
+            if !running { break; }
+            let _ = host_pump_messages(host);
+
+            loop {
+                if host_poll_event(host, ev_k as *i32, ev_w as *i64, ev_a as *i32, ev_b as *i32, ev_c as *i32, ev_d as *i32) != 0 { break; }
+                let kind: i32 = sailfin_intrinsic_pointer_read_i32(ev_k);
+                let wid: i64 = sailfin_intrinsic_pointer_read_i64(ev_w);
+                let ea: i32 = sailfin_intrinsic_pointer_read_i32(ev_a);
+                let eb: i32 = sailfin_intrinsic_pointer_read_i32(ev_b);
+                let ec: i32 = sailfin_intrinsic_pointer_read_i32(ev_c);
+
+                if kind == 2 {
+                    running = false;
+                } else if kind == 10 {
+                    let _ = renderer_recover_device(host);
+                    last_sec = -1;
+                } else {
+                    let _ = registry_handle_window_event(host, kind, wid, ea, eb, ec);
+                    if kind == 3 || kind == 4 || kind == 11 {
+                        last_sec = -1;
+                    }
+                }
+            }
+
+            let now_ms: i64 = sys_monotonic_ms();
+            if (now_ms - last_tick_ms) >= 250 {
+                last_tick_ms = now_ms;
+                let _ = sys_get_local_time(yr_p as *i32, mo_p as *i32, dy_p as *i32, hr_p as *i32, mn_p as *i32, sc_p as *i32, ms_p as *i32);
+                let cur_sec: i32 = sailfin_intrinsic_pointer_read_i32(sc_p);
+                if cur_sec != last_sec {
+                    last_sec = cur_sec;
+                    let _ = plugin_check_hot_reload(host);
+                    let _ = sys_get_metrics(cpu_p as *i32, rmp_p as *i32, rmu_p as *i32, rmt_p as *i32);
+
+                    let _ = render_clock_widget(scene, ren_clock,
+                        sailfin_intrinsic_pointer_read_i32(yr_p), sailfin_intrinsic_pointer_read_i32(mo_p), sailfin_intrinsic_pointer_read_i32(dy_p),
+                        sailfin_intrinsic_pointer_read_i32(hr_p), sailfin_intrinsic_pointer_read_i32(mn_p), cur_sec);
+                    let _ = renderer_present(ren_clock, 0);
+
+                    let _ = render_sysmon_widget(scene, ren_sysmon,
+                        sailfin_intrinsic_pointer_read_i32(cpu_p), sailfin_intrinsic_pointer_read_i32(rmp_p),
+                        sailfin_intrinsic_pointer_read_i32(rmu_p), sailfin_intrinsic_pointer_read_i32(rmt_p));
+                    let _ = renderer_present(ren_sysmon, 0);
+
+                    let _ = renderer_get_stats(ren_clock, st_pres as *i32, st_draw as *i32, st_gly as *i32, st_upl as *i32);
+                    let _ = render_status_widget(scene, ren_status, adapter,
+                        window_get_dpi_percent(win_status),
+                        sailfin_intrinsic_pointer_read_i32(st_pres),
+                        sailfin_intrinsic_pointer_read_i32(st_gly),
+                        host_get_debug_error_count(host));
+                    let _ = renderer_present(ren_status, 0);
+
+                    let _ = registry_tick_and_render(host);
+                    if manager_is_visible(host) != 0 {
+                        let _ = manager_render(host);
+                    }
+                }
+            }
+
+            sys_sleep_ms(30);
+        }
+
+        let _ = state_save(host, state_path as *u8, state_path.length as i32);
+    }
+
+    tray_shutdown(host);
+    manager_destroy(host);
+    renderer_destroy(ren_status);
+    renderer_destroy(ren_sysmon);
+    renderer_destroy(ren_clock);
+    window_destroy(win_status);
+    window_destroy(win_sysmon);
+    window_destroy(win_clock);
+    scene_destroy(scene);
+    host_destroy(host);
+
+    free_bytes(ev_d); free_bytes(ev_c); free_bytes(ev_b); free_bytes(ev_a); free_bytes(ev_w); free_bytes(ev_k);
+    free_bytes(st_upl); free_bytes(st_gly); free_bytes(st_draw); free_bytes(st_pres);
+    free_bytes(rmt_p); free_bytes(rmu_p); free_bytes(rmp_p); free_bytes(cpu_p);
+    free_bytes(ms_p); free_bytes(sc_p); free_bytes(mn_p); free_bytes(hr_p); free_bytes(dy_p); free_bytes(mo_p); free_bytes(yr_p);
+    free_bytes(ptr_slot);
+
+    return exit_code;
+}

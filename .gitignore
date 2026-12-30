@@ -1,0 +1,19 @@
+# Build outputs
+build/
+out/
+.sfn-cache/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.ll
+
+# IDE / OS
+.vs/
+.vscode/
+*.user
+Thumbs.db

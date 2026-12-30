@@ -1,0 +1,15 @@
+[capsule]
+name = "hiraeth/app"
+version = "0.5.0"
+description = "Hiraeth desktop widget engine — M1–M5 Sailfin + D3D12 + DirectComposition + DirectWrite host"
+
+[dependencies]
+"sfn/strings" = "*"
+
+[capabilities]
+required = ["io"]
+
+[build]
+entry = "src/main.sfn"
+kind = "binary"
+link-libs = ["D:/Projects/Hiraeth/build/native/wde_native.lib"]

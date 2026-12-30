@@ -1,0 +1,116 @@
+[widget]
+id = "compact-stats"
+name = "Compact Stats"
+version = "0.2.0"
+schema_version = 1
+
+[window]
+x = 560
+y = 190
+width = 248
+height = 112
+transparent = true
+click_through = false
+always_on_top = false
+
+[render]
+refresh_ms = 1000
+
+[capabilities]
+required = ["system.metrics"]
+optional = ["network"]
+
+[[element]]
+type = "grad_rect"
+x = 4
+y = 4
+w = 240
+h = 104
+radius = 14
+color = [0.08, 0.12, 0.18, 0.85]
+color1 = [0.04, 0.07, 0.12, 0.90]
+
+[[element]]
+type = "round_rect"
+x = 4
+y = 4
+w = 240
+h = 104
+radius = 14
+border_w = 1.2
+color = [0.0, 0.0, 0.0, 0.0]
+color1 = [0.36, 0.82, 0.65, 0.45]
+
+[[element]]
+type = "text"
+x = 18
+y = 14
+font_size = 10.5
+color = [0.40, 0.84, 0.68, 0.92]
+text = "PLUGIN: COMPACT STATS"
+
+# Live SDF circular CPU ring gauge (widget.toml v1 'ring' op)
+[[element]]
+type = "ring"
+x = 206
+y = 54
+radius = 22
+thickness = 4.5
+start_deg = 0
+sweep_deg = 360
+color = [0.16, 0.24, 0.34, 0.75]
+
+[[element]]
+type = "ring"
+x = 206
+y = 54
+radius = 22
+thickness = 4.5
+start_deg = 0
+value = "cpu"
+color = [0.22, 0.78, 0.89, 0.95]
+
+[[element]]
+type = "text"
+x = 18
+y = 34
+font_size = 12
+color = [0.92, 0.96, 1.0, 0.95]
+text = "CPU {{cpu}}"
+
+[[element]]
+type = "bar"
+x = 80
+y = 38
+w = 88
+h = 9
+radius = 4.5
+value = "cpu"
+color = [0.22, 0.78, 0.89, 0.95]
+
+[[element]]
+type = "text"
+x = 18
+y = 58
+font_size = 12
+color = [0.92, 0.96, 1.0, 0.95]
+text = "RAM {{ram}}"
+
+[[element]]
+type = "bar"
+x = 80
+y = 62
+w = 88
+h = 9
+radius = 4.5
+value = "ram"
+color = [0.36, 0.82, 0.65, 0.95]
+
+# Demonstrates runtime capability enforcement: network is NOT granted by default.
+[[element]]
+type = "text"
+x = 18
+y = 84
+font_size = 10.5
+color = [0.76, 0.72, 0.62, 0.90]
+text = "NET: {{network.status}}"

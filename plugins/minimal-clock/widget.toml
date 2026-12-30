@@ -1,0 +1,65 @@
+[widget]
+id = "minimal-clock"
+name = "Minimal Clock"
+version = "0.1.0"
+
+[window]
+x = 560
+y = 40
+width = 240
+height = 88
+transparent = true
+click_through = false
+always_on_top = false
+
+[render]
+refresh_ms = 1000
+
+[capabilities]
+required = ["clock"]
+optional = []
+
+[[element]]
+type = "grad_rect"
+x = 4
+y = 4
+w = 232
+h = 80
+radius = 14
+color = [0.08, 0.12, 0.18, 0.85]
+color1 = [0.04, 0.07, 0.12, 0.90]
+
+[[element]]
+type = "round_rect"
+x = 4
+y = 4
+w = 232
+h = 80
+radius = 14
+border_w = 1.2
+color = [0.0, 0.0, 0.0, 0.0]
+color1 = [0.35, 0.72, 0.88, 0.45]
+
+[[element]]
+type = "text"
+x = 20
+y = 14
+font_size = 10.5
+color = [0.46, 0.78, 0.90, 0.92]
+text = "PLUGIN: MINIMAL CLOCK"
+
+[[element]]
+type = "text"
+x = 20
+y = 30
+font_size = 28
+color = [0.95, 0.98, 1.0, 0.98]
+text = "{{time}}"
+
+[[element]]
+type = "text"
+x = 20
+y = 63
+font_size = 11.5
+color = [0.70, 0.80, 0.90, 0.85]
+text = "{{date}}"

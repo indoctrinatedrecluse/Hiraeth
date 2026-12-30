@@ -1,0 +1,259 @@
+// sailfin/app/src/native_abi.sfn
+// Scalar + opaque-handle C ABI wrapper module for wde_native.dll (ABI v3).
+//
+// Sailfin 0.12.0 note: importing a raw `extern fn` across modules mangles its
+// link symbol (e.g. `foo__native_abi`). Keeping `extern fn` private to this
+// module and exporting thin Sailfin wrapper `fn`s ensures bare C symbols link
+// cleanly against `wde_native.lib`.
+
+extern fn malloc(size: usize) -> *u8;
+extern fn free(ptr: *u8) -> void;
+
+extern fn wde_abi_version() -> i32;
+extern fn wde_host_create(adapter_flags: i32, out_host: **u8) -> i32;
+extern fn wde_host_query_caps(host: *u8) -> i32;
+extern fn wde_host_pump_messages(host: *u8) -> i32;
+extern fn wde_host_get_adapter_name_utf8(host: *u8, buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_host_is_warp(host: *u8) -> i32;
+extern fn wde_host_get_debug_error_count(host: *u8) -> i32;
+extern fn wde_host_pop_log_utf8(host: *u8, out_level: *i32, buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_host_reset_all_click_through(host: *u8) -> i32;
+extern fn wde_host_request_quit(host: *u8) -> i32;
+extern fn wde_last_error_utf8(host: *u8, buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_host_destroy(host: *u8) -> void;
+
+extern fn wde_window_create(
+    host: *u8, x: i32, y: i32, width: i32, height: i32, flags: i32,
+    title_utf8: *u8, title_len: i32, out_window: **u8
+) -> i32;
+extern fn wde_window_get_id(win: *u8) -> i64;
+extern fn wde_window_get_bounds(win: *u8, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32) -> i32;
+extern fn wde_window_get_dpi_percent(win: *u8) -> i32;
+extern fn wde_window_get_monitor_id_utf8(win: *u8, buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_window_ensure_on_screen(win: *u8) -> i32;
+extern fn wde_window_set_bounds(win: *u8, x: i32, y: i32, w: i32, h: i32) -> i32;
+extern fn wde_window_set_mode(win: *u8, flags: i32) -> i32;
+extern fn wde_window_set_hit_mask(win: *u8, mask: *u8, w: i32, h: i32) -> i32;
+extern fn wde_window_update_click_through(win: *u8) -> i32;
+extern fn wde_window_is_visible(win: *u8) -> i32;
+extern fn wde_host_poll_event(
+    host: *u8, out_kind: *i32, out_window_id: *i64,
+    out_a: *i32, out_b: *i32, out_c: *i32, out_d: *i32
+) -> i32;
+extern fn wde_window_destroy(win: *u8) -> void;
+
+extern fn wde_renderer_attach(host: *u8, win: *u8, out_ren: **u8) -> i32;
+extern fn wde_renderer_resize(ren: *u8, phys_w: i32, phys_h: i32, dpi_scale: f64) -> i32;
+extern fn wde_renderer_present(ren: *u8, sync_interval: i32) -> i32;
+extern fn wde_renderer_get_stats(
+    ren: *u8, out_presents: *i32, out_draws: *i32,
+    out_glyphs_cached: *i32, out_atlas_uploads: *i32
+) -> i32;
+extern fn wde_renderer_simulate_device_loss(host: *u8) -> i32;
+extern fn wde_renderer_recover_device(host: *u8) -> i32;
+extern fn wde_renderer_destroy(ren: *u8) -> void;
+
+extern fn wde_scene_create(out_scene: **u8) -> i32;
+extern fn wde_scene_reset(scene: *u8) -> void;
+extern fn wde_scene_clear(scene: *u8, r: f64, g: f64, b: f64, a: f64) -> i32;
+extern fn wde_scene_round_rect(
+    scene: *u8, x: f64, y: f64, w: f64, h: f64, radius: f64,
+    r: f64, g: f64, b: f64, a: f64,
+    border_w: f64, br: f64, bg: f64, bb: f64, ba: f64
+) -> i32;
+extern fn wde_scene_grad_rect(
+    scene: *u8, x: f64, y: f64, w: f64, h: f64, radius: f64,
+    r0: f64, g0: f64, b0: f64, a0: f64,
+    r1: f64, g1: f64, b1: f64, a1: f64
+) -> i32;
+extern fn wde_scene_line(
+    scene: *u8, x0: f64, y0: f64, x1: f64, y1: f64, thickness: f64,
+    r: f64, g: f64, b: f64, a: f64
+) -> i32;
+extern fn wde_scene_text_utf8(
+    scene: *u8, x: f64, y: f64, font_size: f64,
+    r: f64, g: f64, b: f64, a: f64,
+    utf8: *u8, len: i32
+) -> i32;
+extern fn wde_scene_push_clip(scene: *u8, x: f64, y: f64, w: f64, h: f64) -> i32;
+extern fn wde_scene_pop_clip(scene: *u8) -> i32;
+extern fn wde_scene_circle_ring(
+    scene: *u8, cx: f64, cy: f64, radius: f64, thickness: f64,
+    start_deg: f64, sweep_deg: f64,
+    r: f64, g: f64, b: f64, a: f64
+) -> i32;
+extern fn wde_scene_push_opacity(scene: *u8, alpha: f64) -> i32;
+extern fn wde_scene_pop_opacity(scene: *u8) -> i32;
+extern fn wde_scene_submit(scene: *u8, ren: *u8) -> i32;
+extern fn wde_scene_destroy(scene: *u8) -> void;
+
+extern fn wde_sys_get_local_time(
+    out_year: *i32, out_month: *i32, out_day: *i32,
+    out_hour: *i32, out_min: *i32, out_sec: *i32, out_ms: *i32
+) -> i32;
+extern fn wde_sys_get_metrics(
+    out_cpu_pct: *i32, out_ram_pct: *i32,
+    out_ram_used_mb: *i32, out_ram_total_mb: *i32
+) -> i32;
+extern fn wde_sys_monotonic_ms() -> i64;
+extern fn wde_sys_sleep_ms(ms: i32) -> void;
+extern fn wde_sys_get_arg_count() -> i32;
+extern fn wde_sys_get_arg_utf8(index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_sys_get_exe_dir_utf8(buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_sys_write_file_utf8(path_utf8: *u8, path_len: i32, data: *u8, data_len: i32) -> i32;
+extern fn wde_sys_read_file_utf8(path_utf8: *u8, path_len: i32, buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_sys_get_state_path_utf8(buf: *u8, cap: i32, out_len: *i32) -> i32;
+
+extern fn wde_plugins_scan(host: *u8, dir_utf8: *u8, dir_len: i32) -> i32;
+extern fn wde_plugins_count(host: *u8) -> i32;
+extern fn wde_plugin_get_info_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_plugin_get_layout(host: *u8, index: i32, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32, out_flags: *i32) -> i32;
+extern fn wde_plugin_get_denied_count(host: *u8, index: i32) -> i32;
+extern fn wde_plugin_set_enabled(host: *u8, index: i32, enabled: i32) -> i32;
+extern fn wde_plugin_set_cap_grant(host: *u8, index: i32, cap_bit: i32, granted: i32) -> i32;
+extern fn wde_plugin_render(host: *u8, index: i32, ren: *u8) -> i32;
+extern fn wde_plugin_check_hot_reload(host: *u8) -> i32;
+
+extern fn wde_tray_init(host: *u8, tooltip_utf8: *u8, tooltip_len: i32) -> i32;
+extern fn wde_tray_shutdown(host: *u8) -> void;
+extern fn wde_state_load(host: *u8, path_utf8: *u8, path_len: i32) -> i32;
+extern fn wde_state_save(host: *u8, path_utf8: *u8, path_len: i32) -> i32;
+extern fn wde_registry_register_builtin(
+    host: *u8, id_utf8: *u8, id_len: i32, name_utf8: *u8, name_len: i32,
+    win: *u8, ren: *u8, default_x: i32, default_y: i32
+) -> i32;
+extern fn wde_registry_sync_plugins(host: *u8, plugins_dir_utf8: *u8, dir_len: i32) -> i32;
+extern fn wde_registry_count(host: *u8) -> i32;
+extern fn wde_registry_tick_and_render(host: *u8) -> i32;
+extern fn wde_registry_handle_window_event(host: *u8, kind: i32, win_id: i64, a: i32, b: i32, c: i32) -> i32;
+extern fn wde_registry_reset_positions(host: *u8) -> i32;
+extern fn wde_manager_create(host: *u8) -> i32;
+extern fn wde_manager_set_visible(host: *u8, visible: i32) -> i32;
+extern fn wde_manager_is_visible(host: *u8) -> i32;
+extern fn wde_manager_toggle(host: *u8) -> i32;
+extern fn wde_manager_render(host: *u8) -> i32;
+extern fn wde_manager_handle_zone_click(host: *u8, zone_id: i32) -> i32;
+extern fn wde_manager_destroy(host: *u8) -> void;
+
+// Exported Sailfin wrappers (unmangled C calls happen inside this module).
+fn alloc_bytes(size: usize) -> *u8 { return malloc(size); }
+fn free_bytes(ptr: *u8) -> void { free(ptr); }
+
+fn abi_version() -> i32 { return wde_abi_version(); }
+fn host_create(adapter_flags: i32, out_host: **u8) -> i32 { return wde_host_create(adapter_flags, out_host); }
+fn host_query_caps(host: *u8) -> i32 { return wde_host_query_caps(host); }
+fn host_pump_messages(host: *u8) -> i32 { return wde_host_pump_messages(host); }
+fn host_get_adapter_name_utf8(host: *u8, buf: *u8, cap: i32, out_len: *i32) -> i32 { return wde_host_get_adapter_name_utf8(host, buf, cap, out_len); }
+fn host_is_warp(host: *u8) -> i32 { return wde_host_is_warp(host); }
+fn host_get_debug_error_count(host: *u8) -> i32 { return wde_host_get_debug_error_count(host); }
+fn host_pop_log_utf8(host: *u8, out_level: *i32, buf: *u8, cap: i32, out_len: *i32) -> i32 {
+    return wde_host_pop_log_utf8(host, out_level, buf, cap, out_len);
+}
+fn host_reset_all_click_through(host: *u8) -> i32 { return wde_host_reset_all_click_through(host); }
+fn host_request_quit(host: *u8) -> i32 { return wde_host_request_quit(host); }
+fn last_error_utf8(host: *u8, buf: *u8, cap: i32, out_len: *i32) -> i32 { return wde_last_error_utf8(host, buf, cap, out_len); }
+fn host_destroy(host: *u8) -> void { wde_host_destroy(host); }
+
+fn window_create(host: *u8, x: i32, y: i32, width: i32, height: i32, flags: i32, title_utf8: *u8, title_len: i32, out_window: **u8) -> i32 {
+    return wde_window_create(host, x, y, width, height, flags, title_utf8, title_len, out_window);
+}
+fn window_get_id(win: *u8) -> i64 { return wde_window_get_id(win); }
+fn window_get_bounds(win: *u8, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32) -> i32 {
+    return wde_window_get_bounds(win, out_x, out_y, out_w, out_h);
+}
+fn window_get_dpi_percent(win: *u8) -> i32 { return wde_window_get_dpi_percent(win); }
+fn window_ensure_on_screen(win: *u8) -> i32 { return wde_window_ensure_on_screen(win); }
+fn window_set_hit_mask(win: *u8, mask: *u8, w: i32, h: i32) -> i32 { return wde_window_set_hit_mask(win, mask, w, h); }
+fn window_update_click_through(win: *u8) -> i32 { return wde_window_update_click_through(win); }
+fn host_poll_event(host: *u8, out_kind: *i32, out_window_id: *i64, out_a: *i32, out_b: *i32, out_c: *i32, out_d: *i32) -> i32 {
+    return wde_host_poll_event(host, out_kind, out_window_id, out_a, out_b, out_c, out_d);
+}
+fn window_destroy(win: *u8) -> void { wde_window_destroy(win); }
+
+fn renderer_attach(host: *u8, win: *u8, out_ren: **u8) -> i32 { return wde_renderer_attach(host, win, out_ren); }
+fn renderer_resize(ren: *u8, phys_w: i32, phys_h: i32, dpi_scale: f64) -> i32 { return wde_renderer_resize(ren, phys_w, phys_h, dpi_scale); }
+fn renderer_present(ren: *u8, sync_interval: i32) -> i32 { return wde_renderer_present(ren, sync_interval); }
+fn renderer_get_stats(ren: *u8, out_presents: *i32, out_draws: *i32, out_glyphs_cached: *i32, out_atlas_uploads: *i32) -> i32 {
+    return wde_renderer_get_stats(ren, out_presents, out_draws, out_glyphs_cached, out_atlas_uploads);
+}
+fn renderer_simulate_device_loss(host: *u8) -> i32 { return wde_renderer_simulate_device_loss(host); }
+fn renderer_recover_device(host: *u8) -> i32 { return wde_renderer_recover_device(host); }
+fn renderer_destroy(ren: *u8) -> void { wde_renderer_destroy(ren); }
+
+fn scene_create(out_scene: **u8) -> i32 { return wde_scene_create(out_scene); }
+fn scene_reset(scene: *u8) -> void { wde_scene_reset(scene); }
+fn scene_clear(scene: *u8, r: f64, g: f64, b: f64, a: f64) -> i32 { return wde_scene_clear(scene, r, g, b, a); }
+fn scene_round_rect(scene: *u8, x: f64, y: f64, w: f64, h: f64, radius: f64, r: f64, g: f64, b: f64, a: f64, border_w: f64, br: f64, bg: f64, bb: f64, ba: f64) -> i32 {
+    return wde_scene_round_rect(scene, x, y, w, h, radius, r, g, b, a, border_w, br, bg, bb, ba);
+}
+fn scene_grad_rect(scene: *u8, x: f64, y: f64, w: f64, h: f64, radius: f64, r0: f64, g0: f64, b0: f64, a0: f64, r1: f64, g1: f64, b1: f64, a1: f64) -> i32 {
+    return wde_scene_grad_rect(scene, x, y, w, h, radius, r0, g0, b0, a0, r1, g1, b1, a1);
+}
+fn scene_line(scene: *u8, x0: f64, y0: f64, x1: f64, y1: f64, thickness: f64, r: f64, g: f64, b: f64, a: f64) -> i32 {
+    return wde_scene_line(scene, x0, y0, x1, y1, thickness, r, g, b, a);
+}
+fn scene_text_utf8(scene: *u8, x: f64, y: f64, font_size: f64, r: f64, g: f64, b: f64, a: f64, utf8: *u8, len: i32) -> i32 {
+    return wde_scene_text_utf8(scene, x, y, font_size, r, g, b, a, utf8, len);
+}
+fn scene_push_clip(scene: *u8, x: f64, y: f64, w: f64, h: f64) -> i32 { return wde_scene_push_clip(scene, x, y, w, h); }
+fn scene_pop_clip(scene: *u8) -> i32 { return wde_scene_pop_clip(scene); }
+fn scene_circle_ring(scene: *u8, cx: f64, cy: f64, radius: f64, thickness: f64, start_deg: f64, sweep_deg: f64, r: f64, g: f64, b: f64, a: f64) -> i32 {
+    return wde_scene_circle_ring(scene, cx, cy, radius, thickness, start_deg, sweep_deg, r, g, b, a);
+}
+fn scene_push_opacity(scene: *u8, alpha: f64) -> i32 { return wde_scene_push_opacity(scene, alpha); }
+fn scene_pop_opacity(scene: *u8) -> i32 { return wde_scene_pop_opacity(scene); }
+fn scene_submit(scene: *u8, ren: *u8) -> i32 { return wde_scene_submit(scene, ren); }
+fn scene_destroy(scene: *u8) -> void { wde_scene_destroy(scene); }
+
+fn sys_get_local_time(out_year: *i32, out_month: *i32, out_day: *i32, out_hour: *i32, out_min: *i32, out_sec: *i32, out_ms: *i32) -> i32 {
+    return wde_sys_get_local_time(out_year, out_month, out_day, out_hour, out_min, out_sec, out_ms);
+}
+fn sys_get_metrics(out_cpu_pct: *i32, out_ram_pct: *i32, out_ram_used_mb: *i32, out_ram_total_mb: *i32) -> i32 {
+    return wde_sys_get_metrics(out_cpu_pct, out_ram_pct, out_ram_used_mb, out_ram_total_mb);
+}
+fn sys_monotonic_ms() -> i64 { return wde_sys_monotonic_ms(); }
+fn sys_sleep_ms(ms: i32) -> void { wde_sys_sleep_ms(ms); }
+fn sys_get_arg_count() -> i32 { return wde_sys_get_arg_count(); }
+fn sys_get_arg_utf8(index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32 { return wde_sys_get_arg_utf8(index, buf, cap, out_len); }
+fn sys_get_exe_dir_utf8(buf: *u8, cap: i32, out_len: *i32) -> i32 { return wde_sys_get_exe_dir_utf8(buf, cap, out_len); }
+fn sys_write_file_utf8(path_utf8: *u8, path_len: i32, data: *u8, data_len: i32) -> i32 { return wde_sys_write_file_utf8(path_utf8, path_len, data, data_len); }
+fn sys_read_file_utf8(path_utf8: *u8, path_len: i32, buf: *u8, cap: i32, out_len: *i32) -> i32 { return wde_sys_read_file_utf8(path_utf8, path_len, buf, cap, out_len); }
+fn sys_get_state_path_utf8(buf: *u8, cap: i32, out_len: *i32) -> i32 { return wde_sys_get_state_path_utf8(buf, cap, out_len); }
+
+fn plugins_scan(host: *u8, dir_utf8: *u8, dir_len: i32) -> i32 { return wde_plugins_scan(host, dir_utf8, dir_len); }
+fn plugins_count(host: *u8) -> i32 { return wde_plugins_count(host); }
+fn plugin_get_info_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32 {
+    return wde_plugin_get_info_utf8(host, index, buf, cap, out_len);
+}
+fn plugin_get_layout(host: *u8, index: i32, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32, out_flags: *i32) -> i32 {
+    return wde_plugin_get_layout(host, index, out_x, out_y, out_w, out_h, out_flags);
+}
+fn plugin_get_denied_count(host: *u8, index: i32) -> i32 { return wde_plugin_get_denied_count(host, index); }
+fn plugin_set_enabled(host: *u8, index: i32, enabled: i32) -> i32 { return wde_plugin_set_enabled(host, index, enabled); }
+fn plugin_set_cap_grant(host: *u8, index: i32, cap_bit: i32, granted: i32) -> i32 {
+    return wde_plugin_set_cap_grant(host, index, cap_bit, granted);
+}
+fn plugin_render(host: *u8, index: i32, ren: *u8) -> i32 { return wde_plugin_render(host, index, ren); }
+fn plugin_check_hot_reload(host: *u8) -> i32 { return wde_plugin_check_hot_reload(host); }
+
+fn tray_init(host: *u8, tip: *u8, tip_len: i32) -> i32 { return wde_tray_init(host, tip, tip_len); }
+fn tray_shutdown(host: *u8) -> void { wde_tray_shutdown(host); }
+fn state_load(host: *u8, path: *u8, len: i32) -> i32 { return wde_state_load(host, path, len); }
+fn state_save(host: *u8, path: *u8, len: i32) -> i32 { return wde_state_save(host, path, len); }
+fn registry_register_builtin(host: *u8, id: *u8, id_len: i32, name: *u8, name_len: i32, win: *u8, ren: *u8, dx: i32, dy: i32) -> i32 {
+    return wde_registry_register_builtin(host, id, id_len, name, name_len, win, ren, dx, dy);
+}
+fn registry_sync_plugins(host: *u8, dir: *u8, len: i32) -> i32 { return wde_registry_sync_plugins(host, dir, len); }
+fn registry_count(host: *u8) -> i32 { return wde_registry_count(host); }
+fn registry_tick_and_render(host: *u8) -> i32 { return wde_registry_tick_and_render(host); }
+fn registry_handle_window_event(host: *u8, kind: i32, win_id: i64, a: i32, b: i32, c: i32) -> i32 {
+    return wde_registry_handle_window_event(host, kind, win_id, a, b, c);
+}
+fn registry_reset_positions(host: *u8) -> i32 { return wde_registry_reset_positions(host); }
+fn manager_create(host: *u8) -> i32 { return wde_manager_create(host); }
+fn manager_set_visible(host: *u8, visible: i32) -> i32 { return wde_manager_set_visible(host, visible); }
+fn manager_is_visible(host: *u8) -> i32 { return wde_manager_is_visible(host); }
+fn manager_toggle(host: *u8) -> i32 { return wde_manager_toggle(host); }
+fn manager_render(host: *u8) -> i32 { return wde_manager_render(host); }
+fn manager_handle_zone_click(host: *u8, zone_id: i32) -> i32 { return wde_manager_handle_zone_click(host, zone_id); }
+fn manager_destroy(host: *u8) -> void { wde_manager_destroy(host); }

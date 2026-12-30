@@ -1,0 +1,1438 @@
+#ifndef WDE_NATIVE_EXPORTS
+#define WDE_NATIVE_EXPORTS
+#endif
+
+#include "renderer_api.h"
+#include "render_backend.h"
+#include "../common/log_ring.h"
+#include "../d3d12/d3d12_backend.h"
+#include "../plugins/plugin_runtime.h"
+#include "../providers/sys_metrics.h"
+#include "../registry/state_store.h"
+#include "../ui/manager_panel.h"
+#include "../win32/tray_icon.h"
+#include "../win32/window_manager.h"
+
+#include <algorithm>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+thread_local std::string g_last_error;
+
+void set_error(WidgetHost* host, std::string msg);
+void clear_error(WidgetHost* host);
+
+bool copy_utf8_out(const std::string& src, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    const uint32_t len = static_cast<uint32_t>(src.size());
+    if (out_len != nullptr) *out_len = len;
+    if (buf == nullptr || cap == 0u) return true;
+    const uint32_t n = std::min(len, cap - 1u);
+    if (n > 0u) std::memcpy(buf, src.data(), n);
+    buf[n] = 0;
+    return true;
+}
+
+}  // namespace
+
+struct WidgetHost {
+    std::thread::id ui_thread_id;
+    uint32_t adapter_flags = WDE_ADAPTER_LOW_POWER;
+    uint64_t next_window_id = 1;
+    std::string last_error;
+    wde::LogRing log;
+    std::deque<wde::PendingEvent> events;
+    std::unique_ptr<wde::IRenderBackend> backend;
+    wde::PluginManager plugins;
+    wde::StateStore state_store;
+    wde::TrayIcon tray;
+    std::vector<wde::ManagedWidgetEntry> registry;
+    std::string plugins_dir;
+    WidgetWindow* manager_win = nullptr;
+    WidgetRenderer* manager_ren = nullptr;
+    bool manager_visible = false;
+    std::vector<WidgetWindow*> windows;
+    std::vector<wde::SwapChainTarget*> targets;
+};
+
+struct WidgetWindow {
+    WidgetHost* host = nullptr;
+    wde::NativeWindow win;
+    WidgetRenderer* attached_renderer = nullptr;
+};
+
+struct WidgetRenderer {
+    WidgetHost* host = nullptr;
+    WidgetWindow* window = nullptr;
+    wde::SwapChainTarget target;
+};
+
+struct WidgetScene {
+    std::vector<uint8_t> bytes;
+    uint32_t cmd_count = 0;
+
+    WidgetScene() { reset(); }
+
+    void reset() {
+        bytes.clear();
+        bytes.resize(12, 0);
+        bytes[0] = 'W'; bytes[1] = 'D'; bytes[2] = 'E'; bytes[3] = '2';
+        write_u32_at(4, 2u);
+        write_u32_at(8, 0u);
+        cmd_count = 0;
+    }
+
+    void write_u32_at(size_t off, uint32_t v) {
+        bytes[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        bytes[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        bytes[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        bytes[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    }
+
+    void push_u32(uint32_t v) {
+        const size_t off = bytes.size();
+        bytes.resize(off + 4);
+        write_u32_at(off, v);
+    }
+
+    void push_f32(float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        push_u32(bits);
+    }
+
+    void commit_cmd() {
+        cmd_count++;
+        write_u32_at(8, cmd_count);
+    }
+};
+
+namespace {
+
+void set_error(WidgetHost* host, std::string msg) {
+    g_last_error = msg;
+    if (host != nullptr) {
+        host->last_error = msg;
+        host->log.push(wde::kLogError, std::move(msg));
+    }
+}
+
+void clear_error(WidgetHost* host) {
+    g_last_error.clear();
+    if (host != nullptr) host->last_error.clear();
+}
+
+bool check_ui_thread(WidgetHost* host) {
+    if (host == nullptr) {
+        set_error(nullptr, "WidgetHost handle is null");
+        return false;
+    }
+    if (std::this_thread::get_id() != host->ui_thread_id) {
+        set_error(host, "Function must be called on the UI/init thread");
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+extern "C" {
+
+WDE_API uint32_t WDE_CALL wde_abi_version(void) {
+    return WDE_ABI_VERSION;
+}
+
+WDE_API int32_t WDE_CALL wde_host_create(uint32_t adapter_flags, WidgetHost** out_host) {
+    if (out_host == nullptr) {
+        set_error(nullptr, "wde_host_create: out_host is null");
+        return WDE_ERR_INVALID_ARG;
+    }
+    *out_host = nullptr;
+    try {
+        auto host = std::make_unique<WidgetHost>();
+        host->ui_thread_id = std::this_thread::get_id();
+        host->adapter_flags = (adapter_flags == 0u) ? WDE_ADAPTER_LOW_POWER : adapter_flags;
+        host->backend = std::make_unique<wde::D3D12DeviceContext>();
+
+        wde::ensure_dpi_awareness();
+        wde::register_reset_hotkey();
+
+        std::string err;
+        if (!host->backend->initialize(host->adapter_flags, &host->log, err)) {
+            set_error(nullptr, err);
+            return WDE_ERR_D3D12;
+        }
+
+        wde::PendingEvent ready{};
+        ready.kind = WDE_EVENT_READY;
+        ready.a = static_cast<int32_t>(WDE_ABI_VERSION);
+        ready.b = static_cast<int32_t>(host->adapter_flags);
+        ready.c = host->backend->is_warp() ? 1 : 0;
+        host->events.push_back(ready);
+
+        clear_error(host.get());
+        *out_host = host.release();
+        return WDE_OK;
+    } catch (const std::bad_alloc&) {
+        set_error(nullptr, "wde_host_create: out of memory");
+        return WDE_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        set_error(nullptr, std::string("wde_host_create: ") + ex.what());
+        return WDE_ERR_INTERNAL;
+    } catch (...) {
+        set_error(nullptr, "wde_host_create: unknown exception");
+        return WDE_ERR_INTERNAL;
+    }
+}
+
+WDE_API uint32_t WDE_CALL wde_host_query_caps(WidgetHost* host) {
+    if (host == nullptr || !host->backend) return 0u;
+    return host->backend->capabilities();
+}
+
+WDE_API int32_t WDE_CALL wde_host_pump_messages(WidgetHost* host) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    wde::pump_win32_messages(&host->events);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_host_get_adapter_name_utf8(WidgetHost* host, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    if (host == nullptr || !host->backend) return WDE_ERR_INVALID_ARG;
+    copy_utf8_out(host->backend->adapter_name(), buf, cap, out_len);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_host_is_warp(WidgetHost* host) {
+    if (host == nullptr || !host->backend) return 0;
+    return host->backend->is_warp() ? 1 : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_host_get_debug_error_count(WidgetHost* host) {
+    if (host == nullptr || !host->backend) return 0;
+    return host->backend->get_debug_error_count();
+}
+
+WDE_API int32_t WDE_CALL wde_host_pop_log_utf8(WidgetHost* host, uint32_t* out_level, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    uint32_t level = 0;
+    std::string msg;
+    if (!host->log.pop(level, msg)) {
+        if (out_level) *out_level = 0;
+        if (out_len) *out_len = 0;
+        return WDE_STATUS_NO_LOG;
+    }
+    if (out_level) *out_level = level;
+    copy_utf8_out(msg, buf, cap, out_len);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_host_reset_all_click_through(WidgetHost* host) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    for (auto* w : host->windows) {
+        if (w != nullptr) {
+            wde::apply_window_mode(&w->win, w->win.flags & ~WDE_WIN_CLICK_THROUGH);
+        }
+    }
+    host->log.push(wde::kLogInfo, "Reset click-through on all windows");
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_host_request_quit(WidgetHost* host) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    wde::PendingEvent ev{};
+    ev.kind = WDE_EVENT_CLOSE;
+    host->events.push_back(ev);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_last_error_utf8(WidgetHost* host, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    const std::string& src = (host != nullptr && !host->last_error.empty()) ? host->last_error : g_last_error;
+    copy_utf8_out(src, buf, cap, out_len);
+    return WDE_OK;
+}
+
+WDE_API void WDE_CALL wde_host_destroy(WidgetHost* host) {
+    if (host == nullptr) return;
+    try {
+        host->tray.shutdown();
+        wde_manager_destroy(host);
+        // Clean up any plugin windows owned by the unified registry.
+        for (auto& e : host->registry) {
+            if (e.is_plugin) {
+                if (e.renderer) wde_renderer_destroy(e.renderer);
+                if (e.window) wde_window_destroy(e.window);
+                e.renderer = nullptr;
+                e.window = nullptr;
+            }
+        }
+        wde::unregister_reset_hotkey();
+        if (host->backend) {
+            host->backend->shutdown();
+        }
+        delete host;
+    } catch (...) {
+    }
+}
+
+WDE_API int32_t WDE_CALL wde_window_create(
+    WidgetHost* host,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height,
+    uint32_t flags,
+    const uint8_t* title_utf8,
+    uint32_t title_len,
+    WidgetWindow** out_window) {
+    if (out_window == nullptr) {
+        set_error(host, "wde_window_create: out_window is null");
+        return WDE_ERR_INVALID_ARG;
+    }
+    *out_window = nullptr;
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (width <= 0 || height <= 0) {
+        set_error(host, "wde_window_create: width and height must be > 0");
+        return WDE_ERR_INVALID_ARG;
+    }
+    try {
+        auto w = std::make_unique<WidgetWindow>();
+        w->host = host;
+        w->win.id = host->next_window_id++;
+        w->win.x = x;
+        w->win.y = y;
+        w->win.logical_width = width;
+        w->win.logical_height = height;
+        w->win.width = width;
+        w->win.height = height;
+        w->win.flags = flags;
+        w->win.event_queue = &host->events;
+        if (title_utf8 != nullptr && title_len > 0u) {
+            w->win.title_utf8.assign(reinterpret_cast<const char*>(title_utf8), title_len);
+        }
+        if (wde::create_widget_hwnd(&w->win, w->win.title_utf8) == nullptr) {
+            set_error(host, "CreateWindowExW failed");
+            return WDE_ERR_WIN32;
+        }
+        host->windows.push_back(w.get());
+        clear_error(host);
+        *out_window = w.release();
+        return WDE_OK;
+    } catch (const std::bad_alloc&) {
+        set_error(host, "wde_window_create: out of memory");
+        return WDE_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        set_error(host, std::string("wde_window_create: ") + ex.what());
+        return WDE_ERR_INTERNAL;
+    }
+}
+
+WDE_API uint64_t WDE_CALL wde_window_get_id(WidgetWindow* win) {
+    return (win != nullptr) ? win->win.id : 0u;
+}
+
+WDE_API int32_t WDE_CALL wde_window_get_bounds(WidgetWindow* win, int32_t* out_x, int32_t* out_y, int32_t* out_w, int32_t* out_h) {
+    if (win == nullptr) return WDE_ERR_INVALID_ARG;
+    if (out_x) *out_x = win->win.x;
+    if (out_y) *out_y = win->win.y;
+    if (out_w) *out_w = win->win.width;
+    if (out_h) *out_h = win->win.height;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_get_logical_size(WidgetWindow* win, int32_t* out_w, int32_t* out_h) {
+    if (win == nullptr) return WDE_ERR_INVALID_ARG;
+    if (out_w) *out_w = win->win.logical_width;
+    if (out_h) *out_h = win->win.logical_height;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_get_dpi_percent(WidgetWindow* win) {
+    if (win == nullptr) return 100;
+    return static_cast<int32_t>(wde::get_window_dpi_percent(win->win.hwnd));
+}
+
+WDE_API int32_t WDE_CALL wde_window_get_monitor_id_utf8(WidgetWindow* win, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    if (win == nullptr) return WDE_ERR_INVALID_ARG;
+    copy_utf8_out(wde::get_window_monitor_id(win->win.hwnd), buf, cap, out_len);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_ensure_on_screen(WidgetWindow* win) {
+    if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(win->host)) return WDE_ERR_WRONG_THREAD;
+    return wde::ensure_window_on_screen(&win->win) ? 1 : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_window_set_bounds(WidgetWindow* win, int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(win->host)) return WDE_ERR_WRONG_THREAD;
+    if (w <= 0 || h <= 0) {
+        set_error(win->host, "wde_window_set_bounds: width and height must be > 0");
+        return WDE_ERR_INVALID_ARG;
+    }
+    wde::apply_window_bounds(&win->win, x, y, w, h);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_set_mode(WidgetWindow* win, uint32_t flags) {
+    if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(win->host)) return WDE_ERR_WRONG_THREAD;
+    wde::apply_window_mode(&win->win, flags);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_get_mode(WidgetWindow* win) {
+    if (win == nullptr) return 0;
+    return static_cast<int32_t>(win->win.flags);
+}
+
+WDE_API int32_t WDE_CALL wde_window_set_opacity(WidgetWindow* win, double alpha) {
+    if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    const float clamped = std::clamp(static_cast<float>(alpha), 0.0f, 1.0f);
+    win->win.opacity = clamped;
+    if (win->attached_renderer != nullptr && win->host->backend) {
+        std::string err;
+        if (!win->host->backend->set_target_opacity(&win->attached_renderer->target, clamped, err)) {
+            set_error(win->host, err);
+            return WDE_ERR_D3D12;
+        }
+    }
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_set_hit_mask(WidgetWindow* win, const uint8_t* mask, uint32_t w, uint32_t h) {
+    if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(win->host)) return WDE_ERR_WRONG_THREAD;
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (total > 0u && mask == nullptr) {
+        set_error(win->host, "wde_window_set_hit_mask: null mask");
+        return WDE_ERR_INVALID_ARG;
+    }
+    if (total == 0u) win->win.hit_mask.clear();
+    else win->win.hit_mask.assign(mask, mask + total);
+    win->win.hit_mask_w = w;
+    win->win.hit_mask_h = h;
+    wde::update_click_through_state(&win->win);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_clear_hit_zones(WidgetWindow* win) {
+    if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    win->win.hit_zones.clear();
+    win->win.pressed_zone_id = -1;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_add_hit_zone(
+    WidgetWindow* win,
+    int32_t zone_id,
+    int32_t logical_x,
+    int32_t logical_y,
+    int32_t logical_w,
+    int32_t logical_h,
+    int32_t kind) {
+    if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    if (logical_w <= 0 || logical_h <= 0) return WDE_ERR_INVALID_ARG;
+    win->win.hit_zones.push_back(wde::HitZone{ zone_id, logical_x, logical_y, logical_w, logical_h, kind });
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_window_update_click_through(WidgetWindow* win) {
+    if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    wde::update_click_through_state(&win->win);
+    return win->win.ex_transparent_applied ? 1 : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_window_is_visible(WidgetWindow* win) {
+    if (win == nullptr || win->win.hwnd == nullptr) return 0;
+    return IsWindowVisible(win->win.hwnd) ? 1 : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_host_poll_event(
+    WidgetHost* host,
+    uint32_t* out_kind,
+    uint64_t* out_window_id,
+    int32_t* out_a,
+    int32_t* out_b,
+    int32_t* out_c,
+    int32_t* out_d) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (!out_kind || !out_window_id || !out_a || !out_b || !out_c || !out_d) return WDE_ERR_INVALID_ARG;
+    if (host->events.empty()) {
+        *out_kind = WDE_EVENT_NONE;
+        *out_window_id = 0;
+        *out_a = *out_b = *out_c = *out_d = 0;
+        return WDE_STATUS_NO_EVENT;
+    }
+    const wde::PendingEvent ev = host->events.front();
+    host->events.pop_front();
+    *out_kind = ev.kind;
+    *out_window_id = ev.window_id;
+    *out_a = ev.a;
+    *out_b = ev.b;
+    *out_c = ev.c;
+    *out_d = ev.d;
+    return WDE_OK;
+}
+
+WDE_API void WDE_CALL wde_window_destroy(WidgetWindow* win) {
+    if (win == nullptr) return;
+    try {
+        // Safe teardown even if caller forgot to destroy attached renderer first.
+        if (win->attached_renderer != nullptr && win->host != nullptr && win->host->backend) {
+            win->host->backend->drain_gpu();
+            auto& ts = win->host->targets;
+            ts.erase(std::remove(ts.begin(), ts.end(), &win->attached_renderer->target), ts.end());
+            win->host->backend->destroy_target_resources(&win->attached_renderer->target);
+            win->attached_renderer->window = nullptr;
+            win->attached_renderer = nullptr;
+        }
+        if (win->host != nullptr) {
+            auto& ws = win->host->windows;
+            ws.erase(std::remove(ws.begin(), ws.end(), win), ws.end());
+        }
+        wde::destroy_widget_hwnd(&win->win);
+        delete win;
+    } catch (...) {
+    }
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_attach(WidgetHost* host, WidgetWindow* win, WidgetRenderer** out_ren) {
+    if (out_ren == nullptr) return WDE_ERR_INVALID_ARG;
+    *out_ren = nullptr;
+    if (host == nullptr || !host->backend || win == nullptr || win->host != host) {
+        set_error(host, "wde_renderer_attach: invalid host/window handle");
+        return WDE_ERR_INVALID_ARG;
+    }
+    try {
+        auto ren = std::make_unique<WidgetRenderer>();
+        ren->host = host;
+        ren->window = win;
+        ren->target.opacity = win->win.opacity;
+        const float dpi_scale = static_cast<float>(wde::get_window_dpi_percent(win->win.hwnd)) / 100.0f;
+        std::string err;
+        if (!host->backend->create_target(&ren->target, win->win.hwnd, static_cast<uint32_t>(win->win.width), static_cast<uint32_t>(win->win.height), dpi_scale, err)) {
+            set_error(host, err);
+            return WDE_ERR_D3D12;
+        }
+        win->attached_renderer = ren.get();
+        host->targets.push_back(&ren->target);
+        clear_error(host);
+        *out_ren = ren.release();
+        return WDE_OK;
+    } catch (const std::exception& ex) {
+        set_error(host, std::string("wde_renderer_attach: ") + ex.what());
+        return WDE_ERR_INTERNAL;
+    }
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_resize(WidgetRenderer* ren, uint32_t phys_w, uint32_t phys_h, double dpi_scale) {
+    if (ren == nullptr || ren->host == nullptr || !ren->host->backend) return WDE_ERR_INVALID_ARG;
+    std::string err;
+    if (!ren->host->backend->resize_target(&ren->target, phys_w, phys_h, static_cast<float>(dpi_scale), err)) {
+        set_error(ren->host, err);
+        return ren->host->backend->is_device_lost() ? WDE_ERR_DEVICE_LOST : WDE_ERR_D3D12;
+    }
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_upload_texture_rgba8(
+    WidgetHost* host,
+    uint32_t tex_id,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t* rgba_pixels,
+    uint32_t byte_len) {
+    if (host == nullptr || !host->backend) return WDE_ERR_INVALID_ARG;
+    std::string err;
+    if (!host->backend->upload_texture_rgba8(tex_id, width, height, rgba_pixels, byte_len, err)) {
+        set_error(host, err);
+        return WDE_ERR_INVALID_ARG;
+    }
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_destroy_texture(WidgetHost* host, uint32_t tex_id) {
+    if (host == nullptr || !host->backend) return WDE_ERR_INVALID_ARG;
+    return host->backend->destroy_texture(tex_id) ? WDE_OK : WDE_ERR_INVALID_ARG;
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_submit_scene(WidgetRenderer* ren, const uint8_t* cmd_bytes, uint32_t byte_len) {
+    if (ren == nullptr || ren->host == nullptr || !ren->host->backend) return WDE_ERR_INVALID_ARG;
+    std::string err;
+    if (!ren->host->backend->decode_scene(&ren->target, cmd_bytes, byte_len, err)) {
+        set_error(ren->host, err);
+        return WDE_ERR_INVALID_ARG;
+    }
+    clear_error(ren->host);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_present(WidgetRenderer* ren, uint32_t sync_interval) {
+    if (ren == nullptr || ren->host == nullptr || !ren->host->backend) return WDE_ERR_INVALID_ARG;
+    std::string err;
+    const int32_t rc = ren->host->backend->present_target(&ren->target, sync_interval, err);
+    if (rc < 0) {
+        set_error(ren->host, err);
+        if (rc == WDE_ERR_DEVICE_LOST) {
+            wde::PendingEvent ev{};
+            ev.kind = WDE_EVENT_DEVICE_LOST;
+            ev.window_id = ren->window ? ren->window->win.id : 0u;
+            ren->host->events.push_back(ev);
+        }
+    }
+    return rc;
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_get_stats(
+    WidgetRenderer* ren,
+    uint32_t* out_presents,
+    uint32_t* out_draws,
+    uint32_t* out_glyphs_cached,
+    uint32_t* out_atlas_uploads) {
+    if (ren == nullptr || ren->host == nullptr || !ren->host->backend) return WDE_ERR_INVALID_ARG;
+    if (out_presents)      *out_presents      = ren->target.present_count;
+    if (out_draws)         *out_draws         = ren->target.last_draw_count;
+    if (out_glyphs_cached) *out_glyphs_cached = ren->host->backend->cached_glyph_count();
+    if (out_atlas_uploads) *out_atlas_uploads = ren->target.atlas_upload_count;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_get_ext_stats(
+    WidgetRenderer* ren,
+    uint32_t* out_truncated_instances,
+    uint32_t* out_clip_batches,
+    uint32_t* out_textures_alive,
+    uint32_t* out_last_atlas_rows) {
+    if (ren == nullptr || ren->host == nullptr || !ren->host->backend) return WDE_ERR_INVALID_ARG;
+    if (out_truncated_instances) *out_truncated_instances = ren->target.truncated_instances;
+    if (out_clip_batches)        *out_clip_batches        = ren->target.last_clip_batches;
+    if (out_textures_alive)      *out_textures_alive      = ren->host->backend->texture_count();
+    if (out_last_atlas_rows)     *out_last_atlas_rows     = ren->target.last_atlas_rows;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_simulate_device_loss(WidgetHost* host) {
+    if (!check_ui_thread(host) || !host->backend) return WDE_ERR_WRONG_THREAD;
+    host->backend->mark_device_lost();
+    wde::PendingEvent ev{};
+    ev.kind = WDE_EVENT_DEVICE_LOST;
+    host->events.push_back(ev);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_renderer_recover_device(WidgetHost* host) {
+    if (!check_ui_thread(host) || !host->backend) return WDE_ERR_WRONG_THREAD;
+    std::string err;
+    if (!host->backend->recover_all_targets(host->adapter_flags, host->targets, err)) {
+        set_error(host, err);
+        return WDE_ERR_D3D12;
+    }
+    clear_error(host);
+    return WDE_OK;
+}
+
+WDE_API void WDE_CALL wde_renderer_destroy(WidgetRenderer* ren) {
+    if (ren == nullptr) return;
+    try {
+        if (ren->window != nullptr && ren->window->attached_renderer == ren) {
+            ren->window->attached_renderer = nullptr;
+        }
+        if (ren->host != nullptr && ren->host->backend) {
+            ren->host->backend->drain_gpu();
+            auto& v = ren->host->targets;
+            v.erase(std::remove(v.begin(), v.end(), &ren->target), v.end());
+            ren->host->backend->destroy_target_resources(&ren->target);
+        }
+        delete ren;
+    } catch (...) {
+    }
+}
+
+/* Scene builder ('WDE2') */
+WDE_API int32_t WDE_CALL wde_scene_create(WidgetScene** out_scene) {
+    if (out_scene == nullptr) return WDE_ERR_INVALID_ARG;
+    *out_scene = nullptr;
+    try { *out_scene = new WidgetScene(); return WDE_OK; }
+    catch (const std::bad_alloc&) { return WDE_ERR_OUT_OF_MEMORY; }
+}
+
+WDE_API void WDE_CALL wde_scene_reset(WidgetScene* scene) {
+    if (scene != nullptr) scene->reset();
+}
+
+WDE_API int32_t WDE_CALL wde_scene_clear(WidgetScene* scene, double r, double g, double b, double a) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_CLEAR);
+    scene->push_f32(static_cast<float>(r)); scene->push_f32(static_cast<float>(g));
+    scene->push_f32(static_cast<float>(b)); scene->push_f32(static_cast<float>(a));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_round_rect(
+    WidgetScene* scene, double x, double y, double w, double h, double radius,
+    double r, double g, double b, double a,
+    double border_w, double br, double bg, double bb, double ba) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_ROUND_RECT);
+    scene->push_f32(static_cast<float>(x)); scene->push_f32(static_cast<float>(y));
+    scene->push_f32(static_cast<float>(w)); scene->push_f32(static_cast<float>(h)); scene->push_f32(static_cast<float>(radius));
+    scene->push_f32(static_cast<float>(r)); scene->push_f32(static_cast<float>(g));
+    scene->push_f32(static_cast<float>(b)); scene->push_f32(static_cast<float>(a));
+    scene->push_f32(static_cast<float>(border_w));
+    scene->push_f32(static_cast<float>(br)); scene->push_f32(static_cast<float>(bg));
+    scene->push_f32(static_cast<float>(bb)); scene->push_f32(static_cast<float>(ba));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_grad_rect(
+    WidgetScene* scene, double x, double y, double w, double h, double radius,
+    double r0, double g0, double b0, double a0,
+    double r1, double g1, double b1, double a1) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_GRADIENT_RECT);
+    scene->push_f32(static_cast<float>(x)); scene->push_f32(static_cast<float>(y));
+    scene->push_f32(static_cast<float>(w)); scene->push_f32(static_cast<float>(h)); scene->push_f32(static_cast<float>(radius));
+    scene->push_f32(static_cast<float>(r0)); scene->push_f32(static_cast<float>(g0));
+    scene->push_f32(static_cast<float>(b0)); scene->push_f32(static_cast<float>(a0));
+    scene->push_f32(static_cast<float>(r1)); scene->push_f32(static_cast<float>(g1));
+    scene->push_f32(static_cast<float>(b1)); scene->push_f32(static_cast<float>(a1));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_line(
+    WidgetScene* scene, double x0, double y0, double x1, double y1, double thickness,
+    double r, double g, double b, double a) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_LINE);
+    scene->push_f32(static_cast<float>(x0)); scene->push_f32(static_cast<float>(y0));
+    scene->push_f32(static_cast<float>(x1)); scene->push_f32(static_cast<float>(y1));
+    scene->push_f32(static_cast<float>(thickness));
+    scene->push_f32(static_cast<float>(r)); scene->push_f32(static_cast<float>(g));
+    scene->push_f32(static_cast<float>(b)); scene->push_f32(static_cast<float>(a));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_text_utf8(
+    WidgetScene* scene, double x, double y, double font_size,
+    double r, double g, double b, double a,
+    const uint8_t* utf8, uint32_t len) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    if (len > 0u && utf8 == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_TEXT_UTF8);
+    scene->push_f32(static_cast<float>(x)); scene->push_f32(static_cast<float>(y)); scene->push_f32(static_cast<float>(font_size));
+    scene->push_f32(static_cast<float>(r)); scene->push_f32(static_cast<float>(g));
+    scene->push_f32(static_cast<float>(b)); scene->push_f32(static_cast<float>(a));
+    scene->push_u32(len);
+    const uint32_t aligned = (len + 3u) & ~3u;
+    const size_t off = scene->bytes.size();
+    scene->bytes.resize(off + aligned, 0);
+    if (len > 0u) std::memcpy(scene->bytes.data() + off, utf8, len);
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_push_clip(WidgetScene* scene, double x, double y, double w, double h) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_PUSH_CLIP);
+    scene->push_f32(static_cast<float>(x)); scene->push_f32(static_cast<float>(y));
+    scene->push_f32(static_cast<float>(w)); scene->push_f32(static_cast<float>(h));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_pop_clip(WidgetScene* scene) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_POP_CLIP);
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_image(
+    WidgetScene* scene, uint32_t tex_id,
+    double x, double y, double w, double h,
+    double u0, double v0, double u1, double v1,
+    double r, double g, double b, double a) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_IMAGE);
+    scene->push_u32(tex_id);
+    scene->push_f32(static_cast<float>(x)); scene->push_f32(static_cast<float>(y));
+    scene->push_f32(static_cast<float>(w)); scene->push_f32(static_cast<float>(h));
+    scene->push_f32(static_cast<float>(u0)); scene->push_f32(static_cast<float>(v0));
+    scene->push_f32(static_cast<float>(u1)); scene->push_f32(static_cast<float>(v1));
+    scene->push_f32(static_cast<float>(r)); scene->push_f32(static_cast<float>(g));
+    scene->push_f32(static_cast<float>(b)); scene->push_f32(static_cast<float>(a));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_circle_ring(
+    WidgetScene* scene,
+    double cx, double cy, double radius, double thickness,
+    double start_deg, double sweep_deg,
+    double r, double g, double b, double a) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_CIRCLE_RING);
+    scene->push_f32(static_cast<float>(cx)); scene->push_f32(static_cast<float>(cy));
+    scene->push_f32(static_cast<float>(radius)); scene->push_f32(static_cast<float>(thickness));
+    scene->push_f32(static_cast<float>(start_deg)); scene->push_f32(static_cast<float>(sweep_deg));
+    scene->push_f32(static_cast<float>(r)); scene->push_f32(static_cast<float>(g));
+    scene->push_f32(static_cast<float>(b)); scene->push_f32(static_cast<float>(a));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_push_opacity(WidgetScene* scene, double alpha) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_PUSH_OPACITY);
+    scene->push_f32(static_cast<float>(alpha));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_pop_opacity(WidgetScene* scene) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_POP_OPACITY);
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_set_transform(WidgetScene* scene, double tx, double ty, double sx, double sy, double angle_rad) {
+    if (scene == nullptr) return WDE_ERR_INVALID_ARG;
+    scene->push_u32(WDE_CMD_SET_TRANSFORM);
+    scene->push_f32(static_cast<float>(tx)); scene->push_f32(static_cast<float>(ty));
+    scene->push_f32(static_cast<float>(sx)); scene->push_f32(static_cast<float>(sy));
+    scene->push_f32(static_cast<float>(angle_rad));
+    scene->commit_cmd();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_scene_submit(WidgetScene* scene, WidgetRenderer* ren) {
+    if (scene == nullptr || ren == nullptr || ren->host == nullptr) return WDE_ERR_INVALID_ARG;
+    return wde_renderer_submit_scene(ren, scene->bytes.data(), static_cast<uint32_t>(scene->bytes.size()));
+}
+
+WDE_API void WDE_CALL wde_scene_destroy(WidgetScene* scene) {
+    delete scene;
+}
+
+/* System providers */
+WDE_API int32_t WDE_CALL wde_sys_get_local_time(int32_t* y, int32_t* mo, int32_t* d, int32_t* h, int32_t* mi, int32_t* s, int32_t* ms) {
+    int32_t vy=0, vmo=0, vd=0, vh=0, vmi=0, vs=0, vms=0;
+    wde::sys_get_local_time(vy, vmo, vd, vh, vmi, vs, vms);
+    if (y) *y = vy; if (mo) *mo = vmo; if (d) *d = vd;
+    if (h) *h = vh; if (mi) *mi = vmi; if (s) *s = vs; if (ms) *ms = vms;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_sys_get_metrics(int32_t* cpu, int32_t* rp, int32_t* ru, int32_t* rt) {
+    int32_t vc=0, vrp=0, vru=0, vrt=0;
+    wde::sys_get_metrics(vc, vrp, vru, vrt);
+    if (cpu) *cpu = vc; if (rp) *rp = vrp; if (ru) *ru = vru; if (rt) *rt = vrt;
+    return WDE_OK;
+}
+
+WDE_API uint64_t WDE_CALL wde_sys_monotonic_ms(void) { return wde::sys_monotonic_ms(); }
+WDE_API void WDE_CALL wde_sys_sleep_ms(uint32_t ms) { wde::sys_sleep_ms(ms); }
+WDE_API int32_t WDE_CALL wde_sys_get_arg_count(void) { return wde::sys_get_arg_count(); }
+
+WDE_API int32_t WDE_CALL wde_sys_get_arg_utf8(int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    uint32_t len = 0;
+    if (!wde::sys_get_arg_utf8(index, buf, cap, len)) return WDE_ERR_INVALID_ARG;
+    if (out_len) *out_len = len;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_sys_get_exe_dir_utf8(uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    uint32_t len = 0;
+    if (!wde::sys_get_exe_dir_utf8(buf, cap, len)) return WDE_ERR_WIN32;
+    if (out_len) *out_len = len;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_sys_write_file_utf8(const uint8_t* p, uint32_t pl, const uint8_t* d, uint32_t dl) {
+    return wde::sys_write_file_utf8(p, pl, d, dl) ? WDE_OK : WDE_ERR_WIN32;
+}
+
+WDE_API int32_t WDE_CALL wde_sys_read_file_utf8(const uint8_t* p, uint32_t pl, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    uint32_t len = 0;
+    if (!wde::sys_read_file_utf8(p, pl, buf, cap, len)) return WDE_ERR_WIN32;
+    if (out_len) *out_len = len;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_sys_get_state_path_utf8(uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    uint32_t len = 0;
+    wde::sys_get_state_path_utf8(buf, cap, len);
+    if (out_len) *out_len = len;
+    return WDE_OK;
+}
+
+/* Plugins */
+WDE_API int32_t WDE_CALL wde_plugins_scan(WidgetHost* host, const uint8_t* dir_utf8, uint32_t dir_len) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (dir_utf8 == nullptr || dir_len == 0u) return WDE_ERR_INVALID_ARG;
+    try {
+        std::string dir(reinterpret_cast<const char*>(dir_utf8), dir_len);
+        std::string err;
+        int32_t n = host->plugins.scan_directory(dir, err);
+        if (!err.empty() && n == 0) set_error(host, err);
+        else clear_error(host);
+        return n;
+    } catch (const std::exception& ex) {
+        set_error(host, ex.what());
+        return WDE_ERR_INTERNAL;
+    }
+}
+
+WDE_API int32_t WDE_CALL wde_plugins_count(WidgetHost* host) {
+    return (host != nullptr) ? host->plugins.count() : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_get_info_utf8(WidgetHost* host, int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    std::string info = host->plugins.format_info(index);
+    if (info.empty()) return WDE_ERR_INVALID_ARG;
+    copy_utf8_out(info, buf, cap, out_len);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_get_id_utf8(WidgetHost* host, int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    const auto* p = host->plugins.get(index);
+    if (!p) return WDE_ERR_INVALID_ARG;
+    copy_utf8_out(p->id, buf, cap, out_len);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_get_layout(WidgetHost* host, int32_t index, int32_t* x, int32_t* y, int32_t* w, int32_t* h, int32_t* flags) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    const auto* p = host->plugins.get(index);
+    if (!p) return WDE_ERR_INVALID_ARG;
+    if (x) *x = p->x; if (y) *y = p->y; if (w) *w = p->width; if (h) *h = p->height;
+    if (flags) {
+        uint32_t f = WDE_WIN_DRAGGABLE;
+        if (p->transparent) f |= WDE_WIN_TRANSPARENT;
+        if (p->click_through) f |= WDE_WIN_CLICK_THROUGH;
+        if (p->always_on_top) f |= WDE_WIN_ALWAYS_ON_TOP;
+        else f |= WDE_WIN_DESKTOP_ZORDER;
+        *flags = static_cast<int32_t>(f);
+    }
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_get_denied_count(WidgetHost* host, int32_t index) {
+    if (host == nullptr) return 0;
+    const auto* p = host->plugins.get(index);
+    return p ? static_cast<int32_t>(p->denied_attempts) : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_set_enabled(WidgetHost* host, int32_t index, int32_t enabled) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    return host->plugins.set_enabled(index, enabled != 0) ? WDE_OK : WDE_ERR_INVALID_ARG;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_set_cap_grant(WidgetHost* host, int32_t index, uint32_t cap_bit, int32_t granted) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    return host->plugins.set_capability_grant(index, cap_bit, granted != 0) ? WDE_OK : WDE_ERR_INVALID_ARG;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_render(WidgetHost* host, int32_t index, WidgetRenderer* ren) {
+    if (host == nullptr || ren == nullptr) return WDE_ERR_INVALID_ARG;
+    try {
+        wde::PluginSceneData data{};
+        int32_t ms = 0;
+        wde::sys_get_local_time(data.year, data.month, data.day, data.hour, data.minute, data.second, ms);
+        wde::sys_get_metrics(data.cpu_pct, data.ram_pct, data.ram_used_mb, data.ram_total_mb);
+
+        std::vector<uint8_t> bytes;
+        if (!host->plugins.build_scene_bytes(index, data, bytes)) {
+            set_error(host, "wde_plugin_render: plugin missing or disabled");
+            return WDE_ERR_INVALID_ARG;
+        }
+        return wde_renderer_submit_scene(ren, bytes.data(), static_cast<uint32_t>(bytes.size()));
+    } catch (const std::exception& ex) {
+        set_error(host, ex.what());
+        return WDE_ERR_INTERNAL;
+    }
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_check_hot_reload(WidgetHost* host) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    int32_t n = host->plugins.check_hot_reload();
+    if (n > 0) host->log.push(wde::kLogInfo, "Hot-reloaded " + std::to_string(n) + " plugin manifest(s)");
+    return n;
+}
+
+/* =========================================================================
+ * System Tray, Per-ID State Store, Unified Widget Registry & Manager Panel
+ * ========================================================================= */
+namespace {
+
+void save_entry_to_store(WidgetHost* host, const wde::ManagedWidgetEntry& e) {
+    if (!host || !e.window) return;
+    wde::WidgetSavedState st{};
+    st.id = e.id;
+    st.x = e.window->win.x;
+    st.y = e.window->win.y;
+    st.has_pos = true;
+    st.enabled = e.enabled;
+    st.flags = e.window->win.flags & ~WDE_WIN_HIDDEN;
+    st.has_flags = true;
+    st.opacity = e.window->win.opacity;
+    st.monitor_id = wde::get_window_monitor_id(e.window->win.hwnd);
+    if (e.is_plugin && e.plugin_index >= 0) {
+        if (const auto* pm = host->plugins.get(e.plugin_index)) {
+            st.granted_caps = pm->granted_caps;
+            st.has_grants = true;
+        }
+    }
+    host->state_store.set(st);
+}
+
+void save_all_registry_state(WidgetHost* host) {
+    if (!host) return;
+    for (const auto& e : host->registry) {
+        save_entry_to_store(host, e);
+    }
+    if (!host->state_store.loaded_path().empty()) {
+        host->state_store.save(host->state_store.loaded_path());
+    }
+}
+
+void apply_enabled_to_entry(WidgetHost* host, wde::ManagedWidgetEntry& e, bool enabled) {
+    e.enabled = enabled;
+    if (e.is_plugin && e.plugin_index >= 0) {
+        host->plugins.set_enabled(e.plugin_index, enabled);
+    }
+    if (e.window) {
+        uint32_t f = e.window->win.flags;
+        if (enabled) f &= ~WDE_WIN_HIDDEN;
+        else f |= WDE_WIN_HIDDEN;
+        wde::apply_window_mode(&e.window->win, f);
+    }
+    if (enabled && e.renderer) {
+        e.renderer->target.dirty = true;
+    }
+}
+
+}  // namespace
+
+WDE_API int32_t WDE_CALL wde_tray_init(WidgetHost* host, const uint8_t* tooltip_utf8, uint32_t tooltip_len) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    std::string tip;
+    if (tooltip_utf8 && tooltip_len > 0) tip.assign(reinterpret_cast<const char*>(tooltip_utf8), tooltip_len);
+    return host->tray.init(tip, &host->events) ? WDE_OK : WDE_ERR_WIN32;
+}
+
+WDE_API void WDE_CALL wde_tray_shutdown(WidgetHost* host) {
+    if (!host) return;
+    host->tray.shutdown();
+}
+
+WDE_API int32_t WDE_CALL wde_state_load(WidgetHost* host, const uint8_t* path_utf8, uint32_t path_len) {
+    if (host == nullptr || path_utf8 == nullptr || path_len == 0) return WDE_ERR_INVALID_ARG;
+    std::string p(reinterpret_cast<const char*>(path_utf8), path_len);
+    return host->state_store.load(p) ? WDE_OK : WDE_STATUS_NO_EVENT;
+}
+
+WDE_API int32_t WDE_CALL wde_state_save(WidgetHost* host, const uint8_t* path_utf8, uint32_t path_len) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    save_all_registry_state(host);
+    if (path_utf8 && path_len > 0) {
+        std::string p(reinterpret_cast<const char*>(path_utf8), path_len);
+        return host->state_store.save(p) ? WDE_OK : WDE_ERR_WIN32;
+    }
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_state_get_widget(
+    WidgetHost* host,
+    const uint8_t* id_utf8, uint32_t id_len,
+    int32_t* out_x, int32_t* out_y,
+    int32_t* out_enabled, int32_t* out_flags,
+    double* out_opacity, uint32_t* out_granted_caps) {
+    if (!host || !id_utf8 || id_len == 0) return WDE_ERR_INVALID_ARG;
+    std::string id(reinterpret_cast<const char*>(id_utf8), id_len);
+    const auto* st = host->state_store.get(id);
+    if (!st) return WDE_STATUS_NO_EVENT;
+    if (out_x) *out_x = st->x;
+    if (out_y) *out_y = st->y;
+    if (out_enabled) *out_enabled = st->enabled ? 1 : 0;
+    if (out_flags) *out_flags = static_cast<int32_t>(st->flags);
+    if (out_opacity) *out_opacity = static_cast<double>(st->opacity);
+    if (out_granted_caps) *out_granted_caps = st->granted_caps;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_state_set_widget(
+    WidgetHost* host,
+    const uint8_t* id_utf8, uint32_t id_len,
+    int32_t x, int32_t y,
+    int32_t enabled, int32_t flags,
+    double opacity, uint32_t granted_caps,
+    const uint8_t* monitor_utf8, uint32_t monitor_len) {
+    if (!host || !id_utf8 || id_len == 0) return WDE_ERR_INVALID_ARG;
+    wde::WidgetSavedState st{};
+    st.id.assign(reinterpret_cast<const char*>(id_utf8), id_len);
+    st.x = x; st.y = y; st.has_pos = true;
+    st.enabled = (enabled != 0);
+    st.flags = static_cast<uint32_t>(flags); st.has_flags = true;
+    st.opacity = std::clamp(static_cast<float>(opacity), 0.1f, 1.0f);
+    st.granted_caps = granted_caps; st.has_grants = true;
+    if (monitor_utf8 && monitor_len > 0) st.monitor_id.assign(reinterpret_cast<const char*>(monitor_utf8), monitor_len);
+    host->state_store.set(st);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_registry_register_builtin(
+    WidgetHost* host,
+    const uint8_t* id_utf8, uint32_t id_len,
+    const uint8_t* name_utf8, uint32_t name_len,
+    WidgetWindow* win, WidgetRenderer* ren,
+    int32_t default_x, int32_t default_y) {
+    if (!check_ui_thread(host) || !id_utf8 || id_len == 0 || !win || !ren) return WDE_ERR_INVALID_ARG;
+    wde::ManagedWidgetEntry e{};
+    e.id.assign(reinterpret_cast<const char*>(id_utf8), id_len);
+    e.name = (name_utf8 && name_len > 0) ? std::string(reinterpret_cast<const char*>(name_utf8), name_len) : e.id;
+    e.is_plugin = false;
+    e.window = win;
+    e.renderer = ren;
+    e.default_x = default_x;
+    e.default_y = default_y;
+    e.enabled = true;
+
+    if (const auto* saved = host->state_store.get(e.id)) {
+        if (saved->has_pos) {
+            wde::apply_window_bounds(&win->win, saved->x, saved->y, win->win.logical_width, win->win.logical_height);
+            wde::ensure_window_on_screen(&win->win);
+        }
+        if (saved->has_flags) {
+            wde::apply_window_mode(&win->win, saved->flags);
+        }
+        wde_window_set_opacity(win, saved->opacity);
+        apply_enabled_to_entry(host, e, saved->enabled);
+    }
+
+    host->registry.push_back(std::move(e));
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_registry_sync_plugins(WidgetHost* host, const uint8_t* plugins_dir_utf8, uint32_t dir_len) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (plugins_dir_utf8 && dir_len > 0) {
+        host->plugins_dir.assign(reinterpret_cast<const char*>(plugins_dir_utf8), dir_len);
+    }
+    if (host->plugins_dir.empty()) return WDE_ERR_INVALID_ARG;
+
+    // Save current plugin state and tear down existing plugin windows cleanly.
+    for (auto& e : host->registry) {
+        if (e.is_plugin) {
+            save_entry_to_store(host, e);
+            if (e.renderer) wde_renderer_destroy(e.renderer);
+            if (e.window) wde_window_destroy(e.window);
+        }
+    }
+    host->registry.erase(
+        std::remove_if(host->registry.begin(), host->registry.end(),
+                       [](const wde::ManagedWidgetEntry& e) { return e.is_plugin; }),
+        host->registry.end());
+
+    std::string err;
+    const int32_t count = host->plugins.scan_directory(host->plugins_dir, err);
+    for (int32_t i = 0; i < count; ++i) {
+        const auto* pm = host->plugins.get(i);
+        if (!pm) continue;
+
+        int32_t x = pm->x, y = pm->y;
+        uint32_t flags = WDE_WIN_DRAGGABLE | (pm->transparent ? WDE_WIN_TRANSPARENT : 0u) |
+                         (pm->click_through ? WDE_WIN_CLICK_THROUGH : 0u) |
+                         (pm->always_on_top ? WDE_WIN_ALWAYS_ON_TOP : WDE_WIN_DESKTOP_ZORDER);
+        bool enabled = true;
+        float opacity = 1.0f;
+
+        if (const auto* saved = host->state_store.get(pm->id)) {
+            if (saved->has_pos) { x = saved->x; y = saved->y; }
+            if (saved->has_flags) flags = saved->flags;
+            enabled = saved->enabled;
+            opacity = saved->opacity;
+            if (saved->has_grants) {
+                host->plugins.set_capability_grant(i, saved->granted_caps, true);
+            }
+        }
+        if (!enabled) flags |= WDE_WIN_HIDDEN;
+
+        WidgetWindow* pw = nullptr;
+        if (wde_window_create(host, x, y, pm->width, pm->height, flags,
+                              reinterpret_cast<const uint8_t*>(pm->name.data()),
+                              static_cast<uint32_t>(pm->name.size()), &pw) != WDE_OK || !pw) {
+            continue;
+        }
+        wde::ensure_window_on_screen(&pw->win);
+        wde_window_set_opacity(pw, opacity);
+
+        WidgetRenderer* pr = nullptr;
+        if (wde_renderer_attach(host, pw, &pr) != WDE_OK || !pr) {
+            wde_window_destroy(pw);
+            continue;
+        }
+
+        wde::ManagedWidgetEntry e{};
+        e.id = pm->id;
+        e.name = pm->name;
+        e.is_plugin = true;
+        e.plugin_index = i;
+        e.enabled = enabled;
+        e.default_x = pm->x;
+        e.default_y = pm->y;
+        e.window = pw;
+        e.renderer = pr;
+        host->plugins.set_enabled(i, enabled);
+        host->registry.push_back(std::move(e));
+    }
+
+    host->log.push(wde::kLogInfo, "Registry synced " + std::to_string(count) + " plugin widget(s)");
+    if (host->manager_visible) wde_manager_render(host);
+    return count;
+}
+
+WDE_API int32_t WDE_CALL wde_registry_count(WidgetHost* host) {
+    return host ? static_cast<int32_t>(host->registry.size()) : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_registry_tick_and_render(WidgetHost* host) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    int32_t rendered = 0;
+    for (auto& e : host->registry) {
+        if (!e.enabled || !e.is_plugin || !e.renderer) continue;
+        if (wde_plugin_render(host, e.plugin_index, e.renderer) == WDE_OK) {
+            wde_renderer_present(e.renderer, 0);
+            rendered++;
+        }
+    }
+    return rendered;
+}
+
+WDE_API int32_t WDE_CALL wde_registry_handle_window_event(
+    WidgetHost* host, uint32_t kind, uint64_t win_id, int32_t a, int32_t b, int32_t c) {
+    if (!host) return WDE_ERR_INVALID_ARG;
+
+    if (kind == WDE_EVENT_RESET_CLICK_THROUGH) {
+        wde_host_reset_all_click_through(host);
+        save_all_registry_state(host);
+        if (host->manager_visible) wde_manager_render(host);
+        return 1;
+    }
+    if (kind == WDE_EVENT_RESET_POSITIONS) {
+        return wde_registry_reset_positions(host);
+    }
+    if (kind == WDE_EVENT_TRAY_CLICK) {
+        wde_manager_toggle(host);
+        return 1;
+    }
+    if (kind == WDE_EVENT_RELOAD_PLUGINS) {
+        wde_registry_sync_plugins(host, nullptr, 0);
+        return 1;
+    }
+    if (kind == WDE_EVENT_ZONE_CLICK && host->manager_win && host->manager_win->win.id == win_id) {
+        return wde_manager_handle_zone_click(host, a);
+    }
+    if (kind == WDE_EVENT_DISPLAY_CHG) {
+        for (auto& e : host->registry) {
+            if (e.window) wde::ensure_window_on_screen(&e.window->win);
+        }
+        return 1;
+    }
+
+    // Match specific window in unified registry (or Manager Panel).
+    if (host->manager_win && host->manager_win->win.id == win_id && host->manager_ren) {
+        if (kind == WDE_EVENT_RESIZE) {
+            wde_renderer_resize(host->manager_ren, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<double>(c) / 100.0);
+            wde_manager_render(host);
+            return 1;
+        }
+        if (kind == WDE_EVENT_DPI_CHANGED) {
+            wde_renderer_resize(host->manager_ren, static_cast<uint32_t>(b), static_cast<uint32_t>(c), static_cast<double>(a) / 100.0);
+            wde_manager_render(host);
+            return 1;
+        }
+    }
+
+    for (auto& e : host->registry) {
+        if (!e.window || e.window->win.id != win_id) continue;
+        if (kind == WDE_EVENT_RESIZE && e.renderer) {
+            wde_renderer_resize(e.renderer, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<double>(c) / 100.0);
+            return 1;
+        }
+        if (kind == WDE_EVENT_DPI_CHANGED && e.renderer) {
+            wde_renderer_resize(e.renderer, static_cast<uint32_t>(b), static_cast<uint32_t>(c), static_cast<double>(a) / 100.0);
+            return 1;
+        }
+        if (kind == WDE_EVENT_MOVED) {
+            save_entry_to_store(host, e);
+            if (!host->state_store.loaded_path().empty()) {
+                host->state_store.save(host->state_store.loaded_path());
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+WDE_API int32_t WDE_CALL wde_registry_reset_positions(WidgetHost* host) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    for (auto& e : host->registry) {
+        if (e.window) {
+            wde::apply_window_bounds(&e.window->win, e.default_x, e.default_y,
+                                     e.window->win.logical_width, e.window->win.logical_height);
+            wde::ensure_window_on_screen(&e.window->win);
+        }
+    }
+    save_all_registry_state(host);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_manager_create(WidgetHost* host) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (host->manager_win) return WDE_OK;
+
+    const char* title = "Hiraeth Widget Manager";
+    const int32_t init_h = 50 + std::max<int32_t>(1, static_cast<int32_t>(host->registry.size())) * 44 + 54;
+    WidgetWindow* mw = nullptr;
+    int32_t rc = wde_window_create(host, 180, 120, 500, init_h,
+                                   WDE_WIN_TRANSPARENT | WDE_WIN_ALWAYS_ON_TOP | WDE_WIN_HIDDEN,
+                                   reinterpret_cast<const uint8_t*>(title),
+                                   static_cast<uint32_t>(std::strlen(title)), &mw);
+    if (rc != WDE_OK || !mw) return rc;
+
+    WidgetRenderer* mr = nullptr;
+    rc = wde_renderer_attach(host, mw, &mr);
+    if (rc != WDE_OK || !mr) {
+        wde_window_destroy(mw);
+        return rc;
+    }
+
+    host->manager_win = mw;
+    host->manager_ren = mr;
+    host->manager_visible = false;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_manager_set_visible(WidgetHost* host, int32_t visible) {
+    if (!check_ui_thread(host) || !host->manager_win) return WDE_ERR_INVALID_ARG;
+    host->manager_visible = (visible != 0);
+    uint32_t f = host->manager_win->win.flags;
+    if (host->manager_visible) f &= ~WDE_WIN_HIDDEN;
+    else f |= WDE_WIN_HIDDEN;
+    wde::apply_window_mode(&host->manager_win->win, f);
+    if (host->manager_visible) wde_manager_render(host);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_manager_is_visible(WidgetHost* host) {
+    return (host && host->manager_visible) ? 1 : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_manager_toggle(WidgetHost* host) {
+    if (!host || !host->manager_win) return WDE_ERR_INVALID_ARG;
+    return wde_manager_set_visible(host, host->manager_visible ? 0 : 1);
+}
+
+WDE_API int32_t WDE_CALL wde_manager_render(WidgetHost* host) {
+    if (!host || !host->manager_win || !host->manager_ren) return WDE_ERR_INVALID_ARG;
+    std::vector<uint8_t> bytes;
+    int32_t desired_h = 200;
+    if (!wde::build_manager_panel_scene(host, host->registry, host->manager_win, bytes, desired_h)) {
+        return WDE_ERR_INTERNAL;
+    }
+    if (host->manager_win->win.logical_height != desired_h) {
+        wde::apply_window_bounds(&host->manager_win->win, host->manager_win->win.x, host->manager_win->win.y, 500, desired_h);
+        const double scale = static_cast<double>(host->manager_win->win.dpi_percent) / 100.0;
+        wde_renderer_resize(host->manager_ren,
+                            static_cast<uint32_t>(host->manager_win->win.width),
+                            static_cast<uint32_t>(host->manager_win->win.height), scale);
+    }
+    int32_t rc = wde_renderer_submit_scene(host->manager_ren, bytes.data(), static_cast<uint32_t>(bytes.size()));
+    if (rc != WDE_OK) return rc;
+    return wde_renderer_present(host->manager_ren, 0);
+}
+
+WDE_API int32_t WDE_CALL wde_manager_handle_zone_click(WidgetHost* host, int32_t zone_id) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+
+    if (zone_id == wde::ManagerZone::kClose) {
+        wde_manager_set_visible(host, 0);
+        return WDE_OK;
+    }
+    if (zone_id == wde::ManagerZone::kReloadPlugins) {
+        wde_registry_sync_plugins(host, nullptr, 0);
+        return WDE_OK;
+    }
+    if (zone_id == wde::ManagerZone::kResetPositions) {
+        wde_registry_reset_positions(host);
+        return WDE_OK;
+    }
+    if (zone_id == wde::ManagerZone::kResetCT) {
+        wde_host_reset_all_click_through(host);
+        save_all_registry_state(host);
+        wde_manager_render(host);
+        return WDE_OK;
+    }
+    if (zone_id == wde::ManagerZone::kQuit) {
+        wde_host_request_quit(host);
+        return WDE_OK;
+    }
+
+    if (zone_id >= wde::ManagerZone::kRowBase) {
+        const int32_t rel = zone_id - wde::ManagerZone::kRowBase;
+        const int32_t row = rel / wde::ManagerZone::kRowStride;
+        const int32_t col = rel % wde::ManagerZone::kRowStride;
+        if (row >= 0 && row < static_cast<int32_t>(host->registry.size())) {
+            auto& e = host->registry[static_cast<size_t>(row)];
+            if (col == wde::ManagerZone::kColEnable) {
+                apply_enabled_to_entry(host, e, !e.enabled);
+            } else if (col == wde::ManagerZone::kColCT && e.window) {
+                wde::apply_window_mode(&e.window->win, e.window->win.flags ^ WDE_WIN_CLICK_THROUGH);
+            } else if (col == wde::ManagerZone::kColTop && e.window) {
+                const bool is_top = (e.window->win.flags & WDE_WIN_ALWAYS_ON_TOP) != 0u;
+                uint32_t nf = is_top
+                    ? ((e.window->win.flags & ~WDE_WIN_ALWAYS_ON_TOP) | WDE_WIN_DESKTOP_ZORDER)
+                    : ((e.window->win.flags & ~WDE_WIN_DESKTOP_ZORDER) | WDE_WIN_ALWAYS_ON_TOP);
+                wde::apply_window_mode(&e.window->win, nf);
+            } else if (col == wde::ManagerZone::kColOpacity && e.window) {
+                const float cur = e.window->win.opacity;
+                const float next = (cur > 0.85f) ? 0.72f : ((cur > 0.60f) ? 0.48f : 1.0f);
+                wde_window_set_opacity(e.window, next);
+            }
+            save_all_registry_state(host);
+            wde_manager_render(host);
+            return WDE_OK;
+        }
+    }
+    return WDE_ERR_INVALID_ARG;
+}
+
+WDE_API void WDE_CALL wde_manager_destroy(WidgetHost* host) {
+    if (!host) return;
+    if (host->manager_ren) {
+        wde_renderer_destroy(host->manager_ren);
+        host->manager_ren = nullptr;
+    }
+    if (host->manager_win) {
+        wde_window_destroy(host->manager_win);
+        host->manager_win = nullptr;
+    }
+    host->manager_visible = false;
+}
+
+}  // extern "C"

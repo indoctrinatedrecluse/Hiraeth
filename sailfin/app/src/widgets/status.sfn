@@ -1,0 +1,45 @@
+// sailfin/app/src/widgets/status.sfn
+// Transparent Host Diagnostics card (GPU adapter, DPI, presents, glyphs).
+
+import { int_to_string } from "sfn/strings";
+import {
+    scene_reset,
+    scene_clear,
+    scene_round_rect,
+    scene_grad_rect,
+    scene_text_utf8,
+    scene_submit
+} from "../native_abi";
+
+fn render_status_widget(
+    scene: *u8,
+    ren: *u8,
+    adapter_name: string,
+    dpi_pct: i32,
+    presents: i32,
+    glyphs_cached: i32,
+    debug_errs: i32
+) -> i32 {
+    scene_reset(scene);
+    let _ = scene_clear(scene, 0.0, 0.0, 0.0, 0.0);
+
+    // Card (320 x 110 logical px).
+    let _ = scene_grad_rect(scene, 6.0, 6.0, 308.0, 98.0, 16.0,
+        0.070, 0.110, 0.165, 0.82,
+        0.045, 0.068, 0.105, 0.86);
+    let _ = scene_round_rect(scene, 6.0, 6.0, 308.0, 98.0, 16.0,
+        0.0, 0.0, 0.0, 0.0,
+        1.25, 0.42, 0.60, 0.85, 0.40);
+
+    let title: string = "D3D12 + DIRECTCOMPOSITION";
+    let _ = scene_text_utf8(scene, 22.0, 18.0, 11.0, 0.56, 0.72, 0.96, 0.92, title as *u8, title.length as i32);
+    let _ = scene_text_utf8(scene, 22.0, 40.0, 12.5, 0.92, 0.96, 1.0, 0.94, adapter_name as *u8, adapter_name.length as i32);
+
+    let line2: string = "DPI " + int_to_string(dpi_pct as i64) + "%   •   Frames " + int_to_string(presents as i64) + "   •   Glyphs " + int_to_string(glyphs_cached as i64);
+    let _ = scene_text_utf8(scene, 22.0, 62.0, 11.5, 0.72, 0.82, 0.90, 0.85, line2 as *u8, line2.length as i32);
+
+    let line3: string = "D3D12 Debug Errors: " + int_to_string(debug_errs as i64) + "   •   Dirty-only mode";
+    let _ = scene_text_utf8(scene, 22.0, 81.0, 11.0, 0.44, 0.84, 0.66, 0.88, line3 as *u8, line3.length as i32);
+
+    return scene_submit(scene, ren);
+}
