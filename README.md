@@ -14,7 +14,7 @@
 
 Hiraeth is a native Windows x64 desktop widget engine in the spirit of Rainmeter, built deliberately on **Sailfin** and **Direct3D 12** (with Microsoft's **D3DX12** helpers and **DirectComposition**).
 
-The core philosophy is **explicit separation of authority**: Sailfin owns application orchestration, centralized scheduling, policy, and first-party widgets, while a C++20 native backend behind a narrow, scalar-only **C ABI v5** façade owns COM interfaces, Win32 HWNDs, DirectComposition visual trees, GPU fences, resource lifetimes, DirectWrite glyph rasterization, and sandboxed declarative plugin execution. Third-party widgets run through a capability-enforced declarative manifest runtime (`widget.toml` v1) rather than executing arbitrary native code, and the engine dogfoods its own D3D12 pipeline to render its interactive Widget Manager Panel.
+The core philosophy is **explicit separation of authority**: Sailfin owns application orchestration, centralized scheduling, policy, and first-party widgets, while a C++20 native backend behind a narrow, scalar-only **C ABI v6** façade owns COM interfaces, Win32 HWNDs, DirectComposition visual trees, GPU fences, resource lifetimes, DirectWrite glyph rasterization, and sandboxed declarative plugin execution. Third-party widgets run through a capability-enforced declarative manifest runtime (`widget.toml` v1) rather than executing arbitrary native code, and the engine dogfoods its own D3D12 pipeline to render its interactive Widget Manager Panel.
 
 ## Scope
 
@@ -22,10 +22,10 @@ The core philosophy is **explicit separation of authority**: Sailfin owns applic
 - Direct3D 12 rendering from day one via a swappable `IRenderBackend` interface (no D3D11 fallback renderer).
 - Hybrid-GPU-friendly adapter selection (`DXGI_GPU_PREFERENCE_MINIMUM_POWER` default, WARP software fallback).
 - Per-pixel premultiplied-alpha desktop transparency using `WS_EX_NOREDIRECTIONBITMAP`, `CreateSwapChainForComposition`, and DirectComposition.
-- Per-Monitor V2 DPI scaling, mixed-DPI resize handling, display-disconnect clamping, native `HTCAPTION` dragging, right-click context menus, cross-process hit-mask click-through, and global recovery hotkeys (`Ctrl+Alt+Shift+M` / `Ctrl+Alt+Shift+R`).
+- Per-Monitor V2 DPI scaling, mixed-DPI resize handling, display-disconnect clamping, native `HTCAPTION` dragging, interactive resizing with persisted dimensions, magnetic snapping to work-area edges and sibling widgets, per-widget custom right-click context menus, custom frame styles (`glass`, `glow`, `pill`, `minimal`, `none`), optional DWM Acrylic/Mica backdrops, cross-process hit-mask click-through, and global recovery hotkeys (`Ctrl+Alt+Shift+M` / `Ctrl+Alt+Shift+R`).
 - Unified `'WDE2'` (backward-compatible with `'WDE1'`) flat command stream supporting SDF rounded rects, gradients, capsule lines, circular ring gauges, grayscale DirectWrite text atlas, user RGBA8 textures, scissor clip stacks, opacity stacks, and 2D transforms.
-- Unified dynamic widget registry combining built-in Sailfin widgets and unlimited declarative `plugins/*/widget.toml` skins under a shared `[widget.<id>]` state store.
-- Runtime capability enforcement (`clock`, `system.metrics`, `filesystem.read`, `network`, `media`, `process`), hot reload via file timestamps, `.hwidget` packaging/installation with SHA-256 verification, system tray icon, and a self-hosted D3D12 Widget Manager Panel.
+- Unified dynamic widget registry combining built-in Sailfin widgets (`clock`, `sysmon`, `status`, `sparkline`) and unlimited declarative `plugins/*/widget.toml` skins (`minimal-clock`, `compact-stats`, `power-pill`, `focus-glow`) under a shared atomically persisted `[widget.<id>]` state store.
+- Runtime capability enforcement (`clock`, `system.metrics`, `battery`, `filesystem.read`, `network`, `media`, `process`) with live Manager Panel grant toggles, hot reload via file timestamps, `.hwidget` packaging/installation with SHA-256 verification, single-instance guard, Start-with-Windows toggle, system tray icon, and a self-hosted D3D12 Widget Manager Panel.
 - Pull-based structured logging (`LogRing`), explicit D3D12 device-loss detection/recovery (retaining CPU copies of user textures), and automated CTest + `--self-test` verification with D3D12 Debug Layer validation.
 
 **Out of scope**
@@ -40,14 +40,14 @@ The core philosophy is **explicit separation of authority**: Sailfin owns applic
 | Layer | Technology | Role |
 |---|---|---|
 | Host & policy language | Sailfin `0.12.0` (`x86_64-pc-windows-msvc`) | Application core, centralized scheduler, built-in widgets, and effect-checked FFI caller |
-| Native boundary | C ABI v5 (`renderer_api.h`) + `IRenderBackend` | Opaque handles, scalar primitives, UTF-8 byte spans, flat `'WDE2'` command buffers, pull-based events and logs |
+| Native boundary | C ABI v6 (`renderer_api.h`) + `IRenderBackend` | Opaque handles, scalar primitives, UTF-8 byte spans, flat `'WDE2'` command buffers, pull-based events and logs |
 | Native backend | C++20 (MSVC `14.52`, `/W4 /permissive-`) | Owns COM objects, lifetimes, exceptions, thread affinity, plugins, state store, and platform integration |
 | Graphics API | Direct3D 12 + DXGI 1.6 | Single shared low-power device, direct queue, fence-tracked frame rings, descriptors, PSOs, and barriers |
 | D3D12 helpers | Microsoft `DirectX-Headers` (`d3dx12*.h` `v1.613.1`) | Vendored header-only helpers matched to inbox Windows 11 SDK `10.0.26100.0` |
 | Shaders | HLSL (`vs_5_1` / `ps_5_1` via `D3DCompile`) | Unified instanced SDF uber-shader (rounded rects, gradients, lines, rings, glyph quads, RGBA8 textures) |
 | Windowing & composition | Win32 + DWM + DirectComposition | `WS_POPUP` + `WS_EX_NOREDIRECTIONBITMAP`, `CreateSwapChainForComposition`, Per-Monitor V2 DPI, tray icon, hit-zones |
 | Text rendering | DirectWrite (`IDWriteGlyphRunAnalysis`) | Subpixel coverage averaged into a shelf-packed `1024x1024` `R8_UNORM` grayscale atlas with partial-row uploads |
-| Telemetry & OS services | PDH/Win32 (`GetSystemTimes`, `GlobalMemoryStatusEx`) | Local clock, CPU/RAM metrics, exe-dir resolution, and atomic-style state persistence |
+| Telemetry & OS services | Win32 / IP Helper / Registry (`GetSystemTimes`, `GlobalMemoryStatusEx`, `GetSystemPowerStatus`, `GetIfTable2`) | Local clock, CPU/RAM, battery, network KB/s, Windows Light/Dark theme, shell open, autostart toggle, single-instance mutex, and atomic state saves |
 | Plugin runtime | Embedded `widget.toml` v1 evaluator | Declarative layout parser, safe template tokens, hard quotas, capability audit, and timestamp hot reload |
 | Build & verification | CMake, Ninja, CTest, LLVM/LLD `23.1.7`, PowerShell | Builds `wde_native.dll`, `hiraeth.exe`, `wde_hardening_tests.exe`, and `.hwidget` packages |
 
@@ -61,14 +61,14 @@ Sailfin never touches COM pointers, vtables, C++ exceptions, or by-value C struc
 flowchart TB
     subgraph Sailfin["Sailfin Application Layer (Policy & Orchestration)"]
         App["main.sfn (Lifecycle & Centralized Scheduler)"]
-        Builtins["First-Party Widgets (Clock, SysMon, Status)"]
+        Builtins["First-Party Widgets (Clock, SysMon, Status, Sparkline)"]
         ABIWrap["native_abi.sfn (Unmangled C Wrappers)"]
         App --> Builtins
         App --> ABIWrap
         Builtins --> ABIWrap
     end
 
-    ABI["C ABI v5 Boundary (renderer_api.h)<br/>Opaque handles • Scalars • UTF-8 spans • 'WDE2' command stream"]
+    ABI["C ABI v6 Boundary (renderer_api.h)<br/>Opaque handles • Scalars • UTF-8 spans • 'WDE2' command stream"]
     ABIWrap --> ABI
 
     subgraph Native["C++20 Native Backend (wde_native.dll)"]
@@ -77,7 +77,7 @@ flowchart TB
         WinMgr["Win32 Window Manager & Tray Icon<br/>(DPI V2 • Hit-Zones • Click-Through • Z-Order)"]
         Registry["Unified Widget Registry & StateStore ([widget.id])"]
         Plugins["Declarative Plugin Runtime (widget.toml v1 + Caps)"]
-        Providers["OS Providers (Clock • CPU/RAM • Exe Dir • File I/O)"]
+        Providers["OS Providers (Clock • CPU/RAM • Battery • Net • Theme • Autostart)"]
         ManagerUI["Dogfooded Widget Manager Panel"]
         BackendIf["IRenderBackend Interface"]
 
@@ -118,7 +118,7 @@ Data collection cadence is decoupled from GPU presentation. Static widgets submi
 ```mermaid
 sequenceDiagram
     participant Sched as Sailfin Scheduler
-    participant Facade as C ABI v5 Facade
+    participant Facade as C ABI v6 Facade
     participant Win as Win32 / DComp
     participant GPU as D3D12 Backend
     participant DWM as Windows DWM
@@ -159,7 +159,7 @@ Built-in Sailfin widgets and third-party `.hwidget` / `widget.toml` skins conver
 ```mermaid
 flowchart LR
     subgraph Sources["Widget Sources"]
-        Builtin["First-Party Sailfin Widgets<br/>(clock, sysmon, status)"]
+        Builtin["First-Party Sailfin Widgets<br/>(clock, sysmon, status, sparkline)"]
         Pkg["Packaged Skins (.hwidget + .sha256)"]
         Folder["plugins/*/widget.toml<br/>(Hot-Reloaded via GetFileTime)"]
         Pkg -->|"install_plugin.ps1 (verify SHA-256)"| Folder
@@ -167,7 +167,7 @@ flowchart LR
 
     subgraph Gate["Runtime Policy & Capability Gate"]
         Parser["TOML v1 Parser & Hard Quotas<br/>(64 elements • 256B text • >=100ms)"]
-        Caps["Capability Enforcement<br/>Auto-grant: clock, system.metrics<br/>Deny by default: network, process, fs, media"]
+        Caps["Capability Enforcement<br/>Auto-grant: clock, system.metrics, battery<br/>Deny by default: network, process, fs, media"]
         Audit["Denied Attempt Counter & LogRing"]
         Folder --> Parser --> Caps
         Caps -->|ungranted token| Audit
@@ -175,8 +175,8 @@ flowchart LR
 
     subgraph Core["Unified Runtime & Persistence"]
         Reg["Dynamic Widget Registry (unlimited slots)"]
-        Store["StateStore ([widget.id])<br/>x, y, monitor_id, enabled, flags, opacity, grants"]
-        Panel["D3D12 Widget Manager Panel<br/>(Hit-Zones: ON/OFF, CT, TOP, ALPHA, Reload)"]
+        Store["StateStore ([widget.id])<br/>x, y, w, h, monitor_id, enabled, flags, opacity, grants"]
+        Panel["D3D12 Widget Manager Panel<br/>(Hit-Zones: ON/OFF, CT, TOP, ALPHA, CAP, Autostart, Reload)"]
         Builtin --> Reg
         Caps -->|granted tokens only| Reg
         Store <--> Reg

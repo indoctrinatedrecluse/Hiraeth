@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define WDE_ABI_VERSION 5u
+#define WDE_ABI_VERSION 6u
 
 /* Opaque handles — C++ owns all native lifetimes, Win32 HWNDs, and COM interfaces. */
 typedef struct WidgetHost     WidgetHost;
@@ -69,6 +69,17 @@ enum {
 #define WDE_WIN_CLICK_THROUGH  (1u << 3)
 #define WDE_WIN_DRAGGABLE      (1u << 4)
 #define WDE_WIN_HIDDEN         (1u << 5)
+#define WDE_WIN_RESIZABLE      (1u << 6)
+
+/* Optional DWM backdrop modes (Win11 22H2+). */
+enum {
+    WDE_BACKDROP_NONE    = 0,
+    WDE_BACKDROP_ACRYLIC = 1,
+    WDE_BACKDROP_MICA    = 2
+};
+
+/* Track B capability/provider constants. */
+#define WDE_CAP_BATTERY        (1u << 6)  /* plugin cap bitmask */
 
 /* Log levels for wde_host_pop_log_utf8(). */
 enum {
@@ -100,7 +111,8 @@ enum {
     WDE_EVENT_RESET_CLICK_THROUGH = 12, /* global hotkey Ctrl+Alt+Shift+R reset click-through */
     WDE_EVENT_ZONE_CLICK          = 13, /* a=zone_id, b=client_x, c=client_y */
     WDE_EVENT_TRAY_CLICK          = 14, /* left-click tray icon or Ctrl+Alt+Shift+M */
-    WDE_EVENT_RESET_POSITIONS     = 15  /* user triggered Reset Positions */
+    WDE_EVENT_RESET_POSITIONS     = 15, /* user triggered Reset Positions */
+    WDE_EVENT_MENU_CMD            = 16  /* a=custom menu item_id */
 };
 
 /* Flat little-endian scene stream commands ('WDE1' v1 & 'WDE2' v2):
@@ -170,6 +182,15 @@ WDE_API int32_t  WDE_CALL wde_window_set_bounds(WidgetWindow* win, int32_t x, in
 WDE_API int32_t  WDE_CALL wde_window_set_mode(WidgetWindow* win, uint32_t flags);
 WDE_API int32_t  WDE_CALL wde_window_get_mode(WidgetWindow* win);
 WDE_API int32_t  WDE_CALL wde_window_set_opacity(WidgetWindow* win, double alpha);
+WDE_API int32_t  WDE_CALL wde_window_set_backdrop(WidgetWindow* win, int32_t backdrop_mode);
+WDE_API int32_t  WDE_CALL wde_window_set_snap_enabled(WidgetHost* host, int32_t enabled);
+WDE_API int32_t  WDE_CALL wde_window_clear_menu_items(WidgetWindow* win);
+WDE_API int32_t  WDE_CALL wde_window_add_menu_item(
+    WidgetWindow* win,
+    int32_t item_id,
+    const uint8_t* label_utf8,
+    uint32_t label_len,
+    int32_t checked);
 WDE_API int32_t  WDE_CALL wde_window_set_hit_mask(WidgetWindow* win, const uint8_t* mask, uint32_t w, uint32_t h);
 WDE_API int32_t  WDE_CALL wde_window_clear_hit_zones(WidgetWindow* win);
 WDE_API int32_t  WDE_CALL wde_window_add_hit_zone(
@@ -277,6 +298,18 @@ WDE_API int32_t  WDE_CALL wde_sys_get_metrics(
     int32_t* out_ram_pct,
     int32_t* out_ram_used_mb,
     int32_t* out_ram_total_mb);
+WDE_API int32_t  WDE_CALL wde_sys_get_battery(
+    int32_t* out_percent,
+    int32_t* out_charging,
+    int32_t* out_has_battery);
+WDE_API int32_t  WDE_CALL wde_sys_get_network_kbps(
+    int32_t* out_down_kbps,
+    int32_t* out_up_kbps);
+WDE_API int32_t  WDE_CALL wde_sys_is_dark_mode(void);
+WDE_API int32_t  WDE_CALL wde_sys_open_shell_utf8(const uint8_t* target_utf8, uint32_t len);
+WDE_API int32_t  WDE_CALL wde_sys_get_autostart(void);
+WDE_API int32_t  WDE_CALL wde_sys_set_autostart(int32_t enabled);
+WDE_API int32_t  WDE_CALL wde_sys_acquire_single_instance(void);
 WDE_API uint64_t WDE_CALL wde_sys_monotonic_ms(void);
 WDE_API void     WDE_CALL wde_sys_sleep_ms(uint32_t ms);
 WDE_API int32_t  WDE_CALL wde_sys_get_arg_count(void);

@@ -11,7 +11,7 @@
 namespace wde {
 namespace {
 
-constexpr uint32_t kSafeDefaultCaps = kCapClock | kCapSystemMetrics;
+constexpr uint32_t kSafeDefaultCaps = kCapClock | kCapSystemMetrics | kCapBattery;
 
 std::string trim(const std::string& s) {
     size_t a = 0;
@@ -159,6 +159,7 @@ uint32_t PluginManager::parse_cap_name(const std::string& name) {
     if (name == "network")         return kCapNetwork;
     if (name == "media")           return kCapMedia;
     if (name == "process")         return kCapProcess;
+    if (name == "battery")         return kCapBattery;
     return kCapNone;
 }
 
@@ -214,6 +215,14 @@ bool PluginManager::load_manifest_file(const std::string& path, PluginManifest& 
             else if (key == "transparent") m.transparent = parse_bool(val, m.transparent);
             else if (key == "click_through") m.click_through = parse_bool(val, m.click_through);
             else if (key == "always_on_top") m.always_on_top = parse_bool(val, m.always_on_top);
+            else if (key == "resizable") m.resizable = parse_bool(val, m.resizable);
+            else if (key == "frame") m.frame_style = unquote(val);
+            else if (key == "backdrop") {
+                std::string bm = unquote(val);
+                if (bm == "acrylic") m.backdrop_mode = 1;
+                else if (bm == "mica") m.backdrop_mode = 2;
+                else m.backdrop_mode = 0;
+            }
         } else if (section == "render") {
             if (key == "refresh_ms") m.refresh_ms = std::max<uint32_t>(kMinRefreshMs, static_cast<uint32_t>(parse_int(val, 1000)));
         } else if (section == "capabilities") {
@@ -387,6 +396,29 @@ std::string PluginManager::resolve_template(PluginManifest& plugin, const std::s
                 plugin.denied_attempts++;
                 out += "[denied:system.metrics]";
             }
+        } else if (tok == "battery") {
+            if (plugin.granted_caps & kCapBattery) {
+                out += data.has_battery ? (std::to_string(data.battery_pct) + "%" + (data.battery_charging ? "+" : "")) : "AC";
+            } else {
+                plugin.denied_attempts++;
+                out += "[denied:battery]";
+            }
+        } else if (tok == "net_down") {
+            if (plugin.granted_caps & kCapSystemMetrics) {
+                out += std::to_string(data.net_down_kbps) + " KB/s";
+            } else {
+                plugin.denied_attempts++;
+                out += "[denied:system.metrics]";
+            }
+        } else if (tok == "net_up") {
+            if (plugin.granted_caps & kCapSystemMetrics) {
+                out += std::to_string(data.net_up_kbps) + " KB/s";
+            } else {
+                plugin.denied_attempts++;
+                out += "[denied:system.metrics]";
+            }
+        } else if (tok == "theme") {
+            out += data.dark_mode ? "dark" : "light";
         } else if (tok == "network.ip" || tok == "network.status") {
             // Network capability is never auto-granted and has no direct host proxy yet.
             plugin.denied_attempts++;
@@ -411,6 +443,13 @@ int32_t PluginManager::resolve_metric_percent(PluginManifest& plugin, const std:
         }
         return std::clamp(key == "cpu" ? data.cpu_pct : data.ram_pct, 0, 100);
     }
+    if (key == "battery") {
+        if ((plugin.granted_caps & kCapBattery) == 0u) {
+            plugin.denied_attempts++;
+            return 0;
+        }
+        return std::clamp(data.battery_pct, 0, 100);
+    }
     return 0;
 }
 
@@ -428,6 +467,34 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
     push_u32(out_bytes, WDE_CMD_CLEAR);
     push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f);
     cmd_count++;
+
+    // Optional declarative custom frame preset (glass | glow | pill | minimal | none).
+    if (p->frame_style == "glow") {
+        const float fw = static_cast<float>(p->width);
+        const float fh = static_cast<float>(p->height);
+        push_u32(out_bytes, WDE_CMD_ROUND_RECT);
+        push_f32(out_bytes, 1.0f); push_f32(out_bytes, 1.0f); push_f32(out_bytes, fw - 2.0f); push_f32(out_bytes, fh - 2.0f); push_f32(out_bytes, 16.0f);
+        push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f);
+        push_f32(out_bytes, 3.0f); push_f32(out_bytes, 0.22f); push_f32(out_bytes, 0.78f); push_f32(out_bytes, 0.94f); push_f32(out_bytes, 0.35f);
+        cmd_count++;
+    } else if (p->frame_style == "pill") {
+        const float fw = static_cast<float>(p->width);
+        const float fh = static_cast<float>(p->height);
+        const float rad = fh * 0.45f;
+        push_u32(out_bytes, WDE_CMD_ROUND_RECT);
+        push_f32(out_bytes, 2.0f); push_f32(out_bytes, 2.0f); push_f32(out_bytes, fw - 4.0f); push_f32(out_bytes, fh - 4.0f); push_f32(out_bytes, rad);
+        push_f32(out_bytes, 0.07f); push_f32(out_bytes, 0.11f); push_f32(out_bytes, 0.17f); push_f32(out_bytes, 0.86f);
+        push_f32(out_bytes, 1.25f); push_f32(out_bytes, 0.42f); push_f32(out_bytes, 0.72f); push_f32(out_bytes, 0.90f); push_f32(out_bytes, 0.50f);
+        cmd_count++;
+    } else if (p->frame_style == "minimal") {
+        const float fw = static_cast<float>(p->width);
+        const float fh = static_cast<float>(p->height);
+        push_u32(out_bytes, WDE_CMD_ROUND_RECT);
+        push_f32(out_bytes, 2.0f); push_f32(out_bytes, 2.0f); push_f32(out_bytes, fw - 4.0f); push_f32(out_bytes, fh - 4.0f); push_f32(out_bytes, 8.0f);
+        push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f); push_f32(out_bytes, 0.0f);
+        push_f32(out_bytes, 1.0f); push_f32(out_bytes, 0.80f); push_f32(out_bytes, 0.88f); push_f32(out_bytes, 0.96f); push_f32(out_bytes, 0.40f);
+        cmd_count++;
+    }
 
     for (const auto& el : p->elements) {
         if (el.has_clip) {

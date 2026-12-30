@@ -78,6 +78,8 @@ bool StateStore::load(const std::string& path_utf8) {
 
         if (key == "x") { cur->x = parse_i32(val, cur->x); cur->has_pos = true; }
         else if (key == "y") { cur->y = parse_i32(val, cur->y); cur->has_pos = true; }
+        else if (key == "w") { cur->w = parse_i32(val, 0); cur->has_size = (cur->w > 0); }
+        else if (key == "h") { cur->h = parse_i32(val, 0); cur->has_size = (cur->h > 0); }
         else if (key == "enabled") { cur->enabled = (val == "1" || val == "true"); }
         else if (key == "flags") { cur->flags = parse_u32(val, cur->flags); cur->has_flags = true; }
         else if (key == "opacity") { cur->opacity = std::clamp(parse_f32(val, 1.0f), 0.1f, 1.0f); }
@@ -103,6 +105,10 @@ bool StateStore::save(const std::string& path_utf8) const {
         oss << "\n[widget." << e.id << "]\n";
         oss << "x=" << e.x << "\n";
         oss << "y=" << e.y << "\n";
+        if (e.has_size && e.w > 0 && e.h > 0) {
+            oss << "w=" << e.w << "\n";
+            oss << "h=" << e.h << "\n";
+        }
         oss << "enabled=" << (e.enabled ? 1 : 0) << "\n";
         oss << "flags=" << e.flags << "\n";
         oss << "opacity=" << e.opacity << "\n";

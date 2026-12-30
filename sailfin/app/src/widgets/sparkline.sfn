@@ -1,0 +1,99 @@
+// sailfin/app/src/widgets/sparkline.sfn
+// Flagship Track C widget: Rolling CPU Sparkline + Live Network KB/s + Battery card.
+// Showcases ABI v6 'WDE2' hardware scissor clipping, SDF lines, circle_ring, and new OS providers.
+
+import { int_to_string } from "sfn/strings";
+import {
+    scene_reset,
+    scene_clear,
+    scene_round_rect,
+    scene_grad_rect,
+    scene_line,
+    scene_circle_ring,
+    scene_push_clip,
+    scene_pop_clip,
+    scene_text_utf8,
+    scene_submit
+} from "../native_abi";
+
+extern fn sfn_str_read_byte(s: *u8, idx: i64) -> i64;
+
+fn render_sparkline_widget(
+    scene: *u8,
+    ren: *u8,
+    samples: *u8,
+    sample_count: i32,
+    head: i32,
+    cpu_pct: i32,
+    net_down_kbps: i32,
+    net_up_kbps: i32,
+    bat_pct: i32,
+    bat_charging: i32,
+    has_bat: i32
+) -> i32 {
+    scene_reset(scene);
+    let _ = scene_clear(scene, 0.0, 0.0, 0.0, 0.0);
+
+    // Card (320 x 146 logical px).
+    let _ = scene_grad_rect(scene, 6.0, 6.0, 308.0, 134.0, 16.0,
+        0.068, 0.105, 0.162, 0.86,
+        0.040, 0.064, 0.102, 0.90);
+    let _ = scene_round_rect(scene, 6.0, 6.0, 308.0, 134.0, 16.0,
+        0.0, 0.0, 0.0, 0.0,
+        1.25, 0.30, 0.74, 0.88, 0.45);
+
+    let hdr: string = "LIVE TELEMETRY";
+    let _ = scene_text_utf8(scene, 20.0, 16.0, 10.5, 0.42, 0.82, 0.94, 0.92, hdr as *u8, hdr.length as i32);
+
+    // Battery ring gauge (top-right).
+    let mut bat_lbl: string = "AC";
+    if has_bat != 0 {
+        bat_lbl = int_to_string(bat_pct as i64) + "%";
+        if bat_charging != 0 { bat_lbl = bat_lbl + "+"; }
+    }
+    let _ = scene_circle_ring(scene, 286.0, 29.0, 11.0, 2.6, 0.0, 360.0, 0.18, 0.25, 0.35, 0.70);
+    let mut bat_sweep: f64 = ((bat_pct as f64) / 100.0) * 360.0;
+    if has_bat == 0 { bat_sweep = 360.0; }
+    let _ = scene_circle_ring(scene, 286.0, 29.0, 11.0, 2.6, 0.0, bat_sweep, 0.34, 0.86, 0.64, 0.95);
+    let _ = scene_text_utf8(scene, 232.0, 21.0, 10.5, 0.78, 0.88, 0.94, 0.90, bat_lbl as *u8, bat_lbl.length as i32);
+
+    // Sparkline chart frame (clipped via hardware scissor rect!).
+    let gx: f64 = 20.0;
+    let gy: f64 = 44.0;
+    let gw: f64 = 280.0;
+    let gh: f64 = 60.0;
+    let _ = scene_round_rect(scene, gx, gy, gw, gh, 8.0, 0.05, 0.08, 0.13, 0.78, 1.0, 0.24, 0.36, 0.50, 0.40);
+
+    let _ = scene_push_clip(scene, gx + 1.0, gy + 1.0, gw - 2.0, gh - 2.0);
+    // Subtle 25/50/75% horizontal guide lines.
+    let _ = scene_line(scene, gx, gy + 15.0, gx + gw, gy + 15.0, 0.8, 0.24, 0.34, 0.46, 0.30);
+    let _ = scene_line(scene, gx, gy + 30.0, gx + gw, gy + 30.0, 0.8, 0.24, 0.34, 0.46, 0.35);
+    let _ = scene_line(scene, gx, gy + 45.0, gx + gw, gy + 45.0, 0.8, 0.24, 0.34, 0.46, 0.30);
+
+    if sample_count > 1 {
+        let step_x: f64 = gw / ((sample_count - 1) as f64);
+        let mut i: i32 = 1;
+        loop {
+            if i >= sample_count { break; }
+            let idx0: i32 = (head + i - 1) % sample_count;
+            let idx1: i32 = (head + i) % sample_count;
+            let v0: i32 = sfn_str_read_byte(samples, idx0 as i64) as i32;
+            let v1: i32 = sfn_str_read_byte(samples, idx1 as i64) as i32;
+            let x0: f64 = gx + ((i - 1) as f64) * step_x;
+            let x1: f64 = gx + (i as f64) * step_x;
+            let y0: f64 = (gy + gh - 4.0) - (((v0 as f64) / 100.0) * (gh - 8.0));
+            let y1: f64 = (gy + gh - 4.0) - (((v1 as f64) / 100.0) * (gh - 8.0));
+            let _ = scene_line(scene, x0, y0, x1, y1, 2.0, 0.24, 0.82, 0.94, 0.96);
+            i = i + 1;
+        }
+    }
+    let _ = scene_pop_clip(scene);
+
+    // Bottom readout strip: CPU + Net Down/Up.
+    let cpu_str: string = "CPU " + int_to_string(cpu_pct as i64) + "%";
+    let net_str: string = "DN " + int_to_string(net_down_kbps as i64) + " KB/s   UP " + int_to_string(net_up_kbps as i64) + " KB/s";
+    let _ = scene_text_utf8(scene, 20.0, 114.0, 11.5, 0.92, 0.96, 1.0, 0.95, cpu_str as *u8, cpu_str.length as i32);
+    let _ = scene_text_utf8(scene, 112.0, 114.0, 11.0, 0.56, 0.82, 0.72, 0.90, net_str as *u8, net_str.length as i32);
+
+    return scene_submit(scene, ren);
+}

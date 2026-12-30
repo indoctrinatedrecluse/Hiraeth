@@ -72,7 +72,9 @@ fn render_clock_widget(
     day: i32,
     hour: i32,
     minute: i32,
-    second: i32
+    second: i32,
+    use_24h: boolean,
+    show_seconds: boolean
 ) -> i32 {
     scene_reset(scene);
     let _ = scene_clear(scene, 0.0, 0.0, 0.0, 0.0);
@@ -122,16 +124,28 @@ fn render_clock_widget(
     let hour_tick: i32 = ((hour % 12) * 5) + (minute / 12);
     draw_hand(scene, cx, cy, hour_tick, 22.0, 3.2, 0.92, 0.96, 1.0, 0.95);
     draw_hand(scene, cx, cy, minute,    32.0, 2.2, 0.78, 0.90, 0.98, 0.92);
-    draw_hand(scene, cx, cy, second,    37.0, 1.3, 0.22, 0.78, 0.89, 0.95);
+    if show_seconds {
+        draw_hand(scene, cx, cy, second, 37.0, 1.3, 0.22, 0.78, 0.89, 0.95);
+    }
 
     // Center cap.
     let _ = scene_round_rect(scene, cx - 3.5, cy - 3.5, 7.0, 7.0, 3.5,
         0.22, 0.78, 0.89, 1.0,
         0.0, 0.0, 0.0, 0.0, 0.0);
 
-    // Digital readout & date on right side.
-    let time_str: string = pad2(hour) + ":" + pad2(minute) + ":" + pad2(second);
-    let date_str: string = int_to_string(year as i64) + "-" + pad2(month) + "-" + pad2(day);
+    // Digital readout & date on right side (respecting 12h/24h & show_seconds menu toggles).
+    let mut disp_hour: i32 = hour;
+    let mut suffix: string = "";
+    if !use_24h {
+        if hour >= 12 { suffix = " PM"; } else { suffix = " AM"; }
+        disp_hour = hour % 12;
+        if disp_hour == 0 { disp_hour = 12; }
+    }
+    let mut time_str: string = pad2(disp_hour) + ":" + pad2(minute);
+    if show_seconds {
+        time_str = time_str + ":" + pad2(second);
+    }
+    let date_str: string = int_to_string(year as i64) + "-" + pad2(month) + "-" + pad2(day) + suffix;
     let label: string = "HIRAETH CLOCK";
 
     let _ = scene_text_utf8(scene, 138.0, 32.0, 11.0, 0.45, 0.78, 0.90, 0.90, label as *u8, label.length as i32);

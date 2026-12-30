@@ -10,7 +10,10 @@ struct WidgetSavedState {
     std::string id;
     int32_t x = 40;
     int32_t y = 40;
+    int32_t w = 0;
+    int32_t h = 0;
     bool has_pos = false;
+    bool has_size = false;
     bool enabled = true;
     uint32_t flags = 0;
     bool has_flags = false;

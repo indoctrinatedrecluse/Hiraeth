@@ -60,6 +60,9 @@ target_link_libraries(wde_native
         gdi32
         shell32
         shcore
+        iphlpapi
+        ws2_32
+        advapi32
 )
 
 set_target_properties(wde_native PROPERTIES

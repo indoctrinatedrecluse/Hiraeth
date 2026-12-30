@@ -8,6 +8,9 @@
 #include "sys_metrics.h"
 
 #include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -165,18 +168,138 @@ bool sys_get_exe_dir_utf8(uint8_t* buf, uint32_t cap, uint32_t& out_len) {
 bool sys_write_file_utf8(const uint8_t* path_utf8, uint32_t path_len, const uint8_t* data, uint32_t data_len) {
     const std::wstring wpath = utf8_to_wide(path_utf8, path_len);
     if (wpath.empty()) return false;
-    // Ensure parent directory exists.
     const size_t slash = wpath.find_last_of(L"\\/");
     if (slash != std::wstring::npos) {
         const std::wstring dir = wpath.substr(0, slash);
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     }
-    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Atomic write: write to .tmp sibling then MoveFileExW(MOVEFILE_REPLACE_EXISTING) so crashes never corrupt state.
+    const std::wstring tmp_path = wpath + L".tmp";
+    HANDLE h = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     const BOOL ok = (data_len == 0u) || WriteFile(h, data, data_len, &written, nullptr);
+    FlushFileBuffers(h);
     CloseHandle(h);
-    return ok && (written == data_len);
+    if (!ok || written != data_len) {
+        DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    return MoveFileExW(tmp_path.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == TRUE;
+}
+
+namespace {
+uint64_t g_net_prev_rx = 0;
+uint64_t g_net_prev_tx = 0;
+uint64_t g_net_prev_ms = 0;
+bool g_net_primed = false;
+int32_t g_last_down_kbps = 0;
+int32_t g_last_up_kbps = 0;
+HANDLE g_single_instance_mutex = nullptr;
+constexpr wchar_t kRunRegPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kRunValueName[] = L"HiraethWidgetEngine";
+}  // namespace
+
+void sys_get_battery(int32_t& percent, int32_t& charging, int32_t& has_battery) {
+    SYSTEM_POWER_STATUS sps{};
+    if (!GetSystemPowerStatus(&sps) || sps.BatteryFlag == 128 || sps.BatteryLifePercent == 255) {
+        percent = 100;
+        charging = 1;
+        has_battery = 0;
+        return;
+    }
+    has_battery = 1;
+    percent = static_cast<int32_t>(std::min<BYTE>(100, sps.BatteryLifePercent));
+    charging = (sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0) ? 1 : 0;
+}
+
+void sys_get_network_kbps(int32_t& down_kbps, int32_t& up_kbps) {
+    PMIB_IF_TABLE2 table = nullptr;
+    if (GetIfTable2(&table) == NO_ERROR && table != nullptr) {
+        uint64_t rx = 0, tx = 0;
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& row = table->Table[i];
+            if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            if (row.OperStatus != IfOperStatusUp) continue;
+            rx += row.InOctets;
+            tx += row.OutOctets;
+        }
+        FreeMibTable(table);
+        const uint64_t now = GetTickCount64();
+        if (g_net_primed && now > g_net_prev_ms) {
+            const double dt_s = static_cast<double>(now - g_net_prev_ms) / 1000.0;
+            if (dt_s > 0.05) {
+                const uint64_t drx = (rx >= g_net_prev_rx) ? (rx - g_net_prev_rx) : 0;
+                const uint64_t dtx = (tx >= g_net_prev_tx) ? (tx - g_net_prev_tx) : 0;
+                g_last_down_kbps = static_cast<int32_t>((static_cast<double>(drx) / 1024.0) / dt_s);
+                g_last_up_kbps   = static_cast<int32_t>((static_cast<double>(dtx) / 1024.0) / dt_s);
+            }
+        }
+        g_net_prev_rx = rx;
+        g_net_prev_tx = tx;
+        g_net_prev_ms = now;
+        g_net_primed = true;
+    }
+    down_kbps = g_last_down_kbps;
+    up_kbps = g_last_up_kbps;
+}
+
+bool sys_is_dark_mode() {
+    DWORD val = 0;
+    DWORD sz = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+        return (val == 0);
+    }
+    return true;
+}
+
+bool sys_open_shell_utf8(const uint8_t* target_utf8, uint32_t len) {
+    std::wstring wt = utf8_to_wide(target_utf8, len);
+    if (wt.empty()) return false;
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", wt.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<intptr_t>(r) > 32;
+}
+
+bool sys_get_autostart() {
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD sz = sizeof(buf);
+    return RegGetValueW(HKEY_CURRENT_USER, kRunRegPath, kRunValueName, RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS;
+}
+
+bool sys_set_autostart(bool enabled) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG rc = ERROR_SUCCESS;
+    if (enabled) {
+        wchar_t exe[MAX_PATH * 2]{};
+        const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(sizeof(exe) / sizeof(exe[0])));
+        if (n == 0) { RegCloseKey(key); return false; }
+        const std::wstring cmd = L"\"" + std::wstring(exe, n) + L"\"";
+        rc = RegSetValueExW(key, kRunValueName, 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(cmd.c_str()),
+                            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        rc = RegDeleteValueW(key, kRunValueName);
+        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+    }
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
+bool sys_acquire_single_instance() {
+    if (g_single_instance_mutex != nullptr) return true;
+    HANDLE h = CreateMutexW(nullptr, TRUE, L"Local\\HiraethWidgetEngine_SingleInstance");
+    if (h == nullptr) return true;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        return false;
+    }
+    g_single_instance_mutex = h;
+    return true;
 }
 
 bool sys_read_file_utf8(const uint8_t* path_utf8, uint32_t path_len, uint8_t* buf, uint32_t cap, uint32_t& out_len) {

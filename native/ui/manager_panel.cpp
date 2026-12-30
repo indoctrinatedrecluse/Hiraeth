@@ -86,7 +86,7 @@ bool build_manager_panel_scene(
     int32_t& out_logical_h) {
     if (!host || !panel_win) return false;
 
-    const int32_t panel_w = 500;
+    const int32_t panel_w = 540;
     const int32_t row_h = 44;
     const int32_t header_h = 50;
     const int32_t footer_h = 54;
@@ -120,7 +120,7 @@ bool build_manager_panel_scene(
     em.ring(26.0f, 26.0f, 8.0f, 2.5f, 0.0f, 290.0f, 0.24f, 0.80f, 0.92f, 0.95f);
     em.text(44.0f, 16.0f, 14.0f, 0.94f, 0.97f, 1.0f, 0.98f, "HIRAETH WIDGET MANAGER");
     em.text(280.0f, 19.0f, 10.0f, 0.58f, 0.72f, 0.86f, 0.85f,
-            std::to_string(entries.size()) + " widgets  •  ABI v5");
+            std::to_string(entries.size()) + " widgets  •  ABI v6");
 
     // Close button ('X').
     em.round_rect(static_cast<float>(panel_w - 42), 12.0f, 28.0f, 26.0f, 7.0f,
@@ -149,41 +149,45 @@ bool build_manager_panel_scene(
         // Name & badge.
         em.text(42.0f, ry + 8.0f, 12.0f, 0.92f, 0.96f, 1.0f, e.enabled ? 0.96f : 0.55f, e.name);
         std::string meta = e.is_plugin ? "PLUGIN" : "BUILT-IN";
+        int32_t denied = 0;
         if (e.is_plugin && e.plugin_index >= 0) {
-            const int32_t denied = wde_plugin_get_denied_count(host, e.plugin_index);
+            denied = wde_plugin_get_denied_count(host, e.plugin_index);
             if (denied > 0) meta += "  •  DENIED:" + std::to_string(denied);
         }
-        em.text(42.0f, ry + 24.0f, 9.5f, 0.56f, 0.72f, 0.86f, 0.82f, meta);
+        em.text(42.0f, ry + 24.0f, 9.5f, denied > 0 ? 0.95f : 0.56f, denied > 0 ? 0.70f : 0.72f, denied > 0 ? 0.36f : 0.86f, 0.88f, meta);
 
         const int32_t flags = e.window ? wde_window_get_mode(e.window) : 0;
         const bool ct = (flags & WDE_WIN_CLICK_THROUGH) != 0;
         const bool top = (flags & WDE_WIN_ALWAYS_ON_TOP) != 0;
 
-        // 4 clickable pills per row: ON/OFF, CT, TOP, OPACITY
+        // Interactive pills per row: ON/OFF, CT, TOP, ALPHA, optional CAP grant toggle.
         const int32_t base_z = ManagerZone::kRowBase + i * ManagerZone::kRowStride;
 
-        // Enable pill
-        wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColEnable, 268, static_cast<int32_t>(ry) + 9, 48, 22, WDE_ZONE_BUTTON);
-        em.round_rect(268.0f, ry + 9.0f, 48.0f, 22.0f, 6.0f,
+        wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColEnable, 260, static_cast<int32_t>(ry) + 9, 44, 22, WDE_ZONE_BUTTON);
+        em.round_rect(260.0f, ry + 9.0f, 44.0f, 22.0f, 6.0f,
                       e.enabled ? 0.16f : 0.18f, e.enabled ? 0.52f : 0.22f, e.enabled ? 0.42f : 0.30f, 0.92f);
-        em.text(e.enabled ? 281.0f : 279.0f, ry + 13.0f, 10.0f, 0.95f, 0.98f, 1.0f, 0.96f, e.enabled ? "ON" : "OFF");
+        em.text(e.enabled ? 271.0f : 269.0f, ry + 13.0f, 10.0f, 0.95f, 0.98f, 1.0f, 0.96f, e.enabled ? "ON" : "OFF");
 
-        // Click-Through pill
-        wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColCT, 322, static_cast<int32_t>(ry) + 9, 42, 22, WDE_ZONE_BUTTON);
-        em.round_rect(322.0f, ry + 9.0f, 42.0f, 22.0f, 6.0f,
+        wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColCT, 310, static_cast<int32_t>(ry) + 9, 38, 22, WDE_ZONE_BUTTON);
+        em.round_rect(310.0f, ry + 9.0f, 38.0f, 22.0f, 6.0f,
                       ct ? 0.62f : 0.18f, ct ? 0.44f : 0.24f, ct ? 0.12f : 0.34f, 0.90f);
-        em.text(335.0f, ry + 13.0f, 10.0f, 0.95f, 0.98f, 1.0f, 0.95f, "CT");
+        em.text(321.0f, ry + 13.0f, 10.0f, 0.95f, 0.98f, 1.0f, 0.95f, "CT");
 
-        // TopMost pill
-        wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColTop, 370, static_cast<int32_t>(ry) + 9, 46, 22, WDE_ZONE_BUTTON);
-        em.round_rect(370.0f, ry + 9.0f, 46.0f, 22.0f, 6.0f,
+        wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColTop, 354, static_cast<int32_t>(ry) + 9, 42, 22, WDE_ZONE_BUTTON);
+        em.round_rect(354.0f, ry + 9.0f, 42.0f, 22.0f, 6.0f,
                       top ? 0.18f : 0.18f, top ? 0.48f : 0.24f, top ? 0.68f : 0.34f, 0.90f);
-        em.text(381.0f, ry + 13.0f, 10.0f, 0.95f, 0.98f, 1.0f, 0.95f, "TOP");
+        em.text(364.0f, ry + 13.0f, 10.0f, 0.95f, 0.98f, 1.0f, 0.95f, "TOP");
 
-        // Opacity button
-        wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColOpacity, 422, static_cast<int32_t>(ry) + 9, 52, 22, WDE_ZONE_BUTTON);
-        em.round_rect(422.0f, ry + 9.0f, 52.0f, 22.0f, 6.0f, 0.16f, 0.24f, 0.36f, 0.90f);
-        em.text(432.0f, ry + 13.0f, 10.0f, 0.85f, 0.92f, 0.98f, 0.95f, "ALPHA");
+        wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColOpacity, 402, static_cast<int32_t>(ry) + 9, 52, 22, WDE_ZONE_BUTTON);
+        em.round_rect(402.0f, ry + 9.0f, 52.0f, 22.0f, 6.0f, 0.16f, 0.24f, 0.36f, 0.90f);
+        em.text(412.0f, ry + 13.0f, 10.0f, 0.85f, 0.92f, 0.98f, 0.95f, "ALPHA");
+
+        if (e.is_plugin) {
+            wde_window_add_hit_zone(panel_win, base_z + ManagerZone::kColCapToggle, 460, static_cast<int32_t>(ry) + 9, 56, 22, WDE_ZONE_BUTTON);
+            em.round_rect(460.0f, ry + 9.0f, 56.0f, 22.0f, 6.0f,
+                          denied > 0 ? 0.48f : 0.16f, denied > 0 ? 0.30f : 0.38f, denied > 0 ? 0.12f : 0.30f, 0.90f);
+            em.text(469.0f, ry + 13.0f, 9.5f, 0.95f, 0.98f, 1.0f, 0.95f, denied > 0 ? "GRANT" : "CAPS");
+        }
     }
 
     // Footer action bar.
@@ -191,13 +195,16 @@ bool build_manager_panel_scene(
     auto footer_btn = [&](int32_t zid, float bx, float bw, const std::string& label, float r, float g, float bl) {
         wde_window_add_hit_zone(panel_win, zid, static_cast<int32_t>(bx), static_cast<int32_t>(fy), static_cast<int32_t>(bw), 30, WDE_ZONE_BUTTON);
         em.round_rect(bx, fy, bw, 30.0f, 8.0f, r, g, bl, 0.90f, 1.0f, 0.50f, 0.65f, 0.80f, 0.30f);
-        em.text(bx + 12.0f, fy + 8.0f, 10.5f, 0.95f, 0.98f, 1.0f, 0.96f, label);
+        em.text(bx + 10.0f, fy + 8.0f, 10.0f, 0.95f, 0.98f, 1.0f, 0.96f, label);
     };
 
-    footer_btn(ManagerZone::kReloadPlugins,  14.0f,  112.0f, "Reload Plugins",  0.14f, 0.34f, 0.46f);
-    footer_btn(ManagerZone::kResetPositions, 134.0f, 118.0f, "Reset Positions", 0.16f, 0.26f, 0.38f);
-    footer_btn(ManagerZone::kResetCT,        260.0f, 134.0f, "Reset Click-Thru",0.22f, 0.30f, 0.40f);
-    footer_btn(ManagerZone::kQuit,           402.0f, 84.0f,  "Quit App",        0.48f, 0.16f, 0.20f);
+    const bool auto_on = (wde_sys_get_autostart() != 0);
+    footer_btn(ManagerZone::kReloadPlugins,  14.0f,  98.0f,  "Reload All",    0.14f, 0.34f, 0.46f);
+    footer_btn(ManagerZone::kResetPositions, 118.0f, 96.0f,  "Reset Pos",     0.16f, 0.26f, 0.38f);
+    footer_btn(ManagerZone::kResetCT,        220.0f, 108.0f, "Reset CT",      0.20f, 0.28f, 0.40f);
+    footer_btn(ManagerZone::kAutostart,      334.0f, 112.0f, auto_on ? "Autostart: ON" : "Autostart: OFF",
+               auto_on ? 0.16f : 0.20f, auto_on ? 0.48f : 0.24f, auto_on ? 0.38f : 0.32f);
+    footer_btn(ManagerZone::kQuit,           452.0f, 74.0f,  "Quit",          0.48f, 0.16f, 0.20f);
 
     write_u32_at(out_scene_bytes, 8, em.count);
     return true;

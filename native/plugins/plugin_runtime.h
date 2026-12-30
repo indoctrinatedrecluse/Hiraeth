@@ -22,7 +22,8 @@ enum PluginCap : uint32_t {
     kCapFilesystemRead = 1u << 2,
     kCapNetwork        = 1u << 3,
     kCapMedia          = 1u << 4,
-    kCapProcess        = 1u << 5
+    kCapProcess        = 1u << 5,
+    kCapBattery        = 1u << 6
 };
 
 enum class ElementKind : uint32_t {
@@ -65,6 +66,9 @@ struct PluginManifest {
     bool transparent = true;
     bool click_through = false;
     bool always_on_top = false;
+    bool resizable = true;
+    std::string frame_style = "glass";  // glass | minimal | pill | glow | none
+    int32_t backdrop_mode = 0;          // 0=none, 1=acrylic, 2=mica
     uint32_t refresh_ms = 1000;
 
     uint32_t required_caps = kCapNone;
@@ -81,6 +85,9 @@ struct PluginSceneData {
     int32_t year = 2026, month = 1, day = 1;
     int32_t hour = 0, minute = 0, second = 0;
     int32_t cpu_pct = 0, ram_pct = 0, ram_used_mb = 0, ram_total_mb = 0;
+    int32_t battery_pct = 100, battery_charging = 1, has_battery = 0;
+    int32_t net_down_kbps = 0, net_up_kbps = 0;
+    bool dark_mode = true;
 };
 
 class PluginManager {

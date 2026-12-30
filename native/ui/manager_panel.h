@@ -34,7 +34,8 @@ namespace ManagerZone {
     constexpr int32_t kReloadPlugins  = 201;
     constexpr int32_t kResetPositions = 202;
     constexpr int32_t kResetCT        = 203;
-    constexpr int32_t kQuit           = 204;
+    constexpr int32_t kAutostart      = 204;
+    constexpr int32_t kQuit           = 205;
 
     constexpr int32_t kRowBase        = 1000;
     constexpr int32_t kRowStride      = 10;
@@ -42,6 +43,7 @@ namespace ManagerZone {
     constexpr int32_t kColCT          = 1;
     constexpr int32_t kColTop         = 2;
     constexpr int32_t kColOpacity     = 3;
+    constexpr int32_t kColCapToggle   = 4;
 }
 
 bool build_manager_panel_scene(

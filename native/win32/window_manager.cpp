@@ -1,10 +1,19 @@
 #include "window_manager.h"
 #include "../abi/renderer_api.h"
 
+#include <dwmapi.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
 
 namespace wde {
 namespace {
@@ -24,6 +33,7 @@ constexpr UINT kMenuZOrderTopMost      = 1004;
 constexpr UINT kMenuReloadPlugins      = 1005;
 constexpr UINT kMenuResetClickThrough  = 1006;
 constexpr UINT kMenuQuit               = 1007;
+constexpr UINT kMenuCustomBase         = 5000;
 
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -96,6 +106,16 @@ void show_context_menu(HWND hwnd, NativeWindow* state, POINT screen_pt) {
     const bool top = (state->flags & WDE_WIN_ALWAYS_ON_TOP) != 0u;
     const bool desk = (state->flags & WDE_WIN_DESKTOP_ZORDER) != 0u && !top;
 
+    if (!state->custom_menu_items.empty()) {
+        for (size_t i = 0; i < state->custom_menu_items.size() && i < 32; ++i) {
+            const auto& ci = state->custom_menu_items[i];
+            std::wstring wlbl = utf8_to_wide(ci.label_utf8);
+            AppendMenuW(menu, MF_STRING | (ci.checked ? MF_CHECKED : 0),
+                        kMenuCustomBase + static_cast<UINT>(i), wlbl.c_str());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+
     AppendMenuW(menu, MF_STRING | (ct ? MF_CHECKED : 0), kMenuToggleClickThrough, L"Click-Through");
     AppendMenuW(menu, MF_STRING, kMenuResetClickThrough, L"Reset All Click-Through (Ctrl+Alt+Shift+R)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -109,6 +129,12 @@ void show_context_menu(HWND hwnd, NativeWindow* state, POINT screen_pt) {
     SetForegroundWindow(hwnd);
     UINT cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, screen_pt.x, screen_pt.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
+
+    if (cmd >= kMenuCustomBase && cmd < kMenuCustomBase + static_cast<UINT>(state->custom_menu_items.size())) {
+        const auto& ci = state->custom_menu_items[cmd - kMenuCustomBase];
+        push_event(state, WDE_EVENT_MENU_CMD, ci.item_id);
+        return;
+    }
 
     switch (cmd) {
         case kMenuToggleClickThrough:
@@ -166,7 +192,79 @@ LRESULT CALLBACK widget_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 state->width = w;
                 state->height = h;
                 state->dpi_percent = get_window_dpi_percent(hwnd);
+                const double scale = (state->dpi_percent > 0u) ? (static_cast<double>(state->dpi_percent) / 100.0) : 1.0;
+                if (state->moving) {
+                    state->logical_width = std::max<int32_t>(120, static_cast<int32_t>(std::lround(w / scale)));
+                    state->logical_height = std::max<int32_t>(64, static_cast<int32_t>(std::lround(h / scale)));
+                }
                 push_event(state, WDE_EVENT_RESIZE, w, h, static_cast<int32_t>(state->dpi_percent));
+            }
+            return 0;
+        }
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            if (mmi) {
+                mmi->ptMinTrackSize.x = scale_px(120, state->dpi_percent);
+                mmi->ptMinTrackSize.y = scale_px(64, state->dpi_percent);
+            }
+            return 0;
+        }
+
+        case WM_MOVING: {
+            // Magnetic snapping to monitor work area edges & sibling widget bounds.
+            if (state->snap_enabled_ptr && *state->snap_enabled_ptr && lParam != 0) {
+                auto* r = reinterpret_cast<RECT*>(lParam);
+                const int32_t rw = r->right - r->left;
+                const int32_t rh = r->bottom - r->top;
+                const int32_t snap = scale_px(10, state->dpi_percent);
+
+                HMONITOR mon = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                bool snapped_x = false;
+                bool snapped_y = false;
+
+                auto try_snap_x = [&](LONG target_x, LONG cur_edge) {
+                    if (!snapped_x && std::abs(cur_edge - target_x) <= snap) {
+                        const LONG dx = target_x - cur_edge;
+                        r->left += dx; r->right += dx;
+                        snapped_x = true;
+                    }
+                };
+                auto try_snap_y = [&](LONG target_y, LONG cur_edge) {
+                    if (!snapped_y && std::abs(cur_edge - target_y) <= snap) {
+                        const LONG dy = target_y - cur_edge;
+                        r->top += dy; r->bottom += dy;
+                        snapped_y = true;
+                    }
+                };
+
+                if (GetMonitorInfoW(mon, &mi)) {
+                    try_snap_x(mi.rcWork.left, r->left);
+                    try_snap_x(mi.rcWork.right, r->right);
+                    try_snap_y(mi.rcWork.top, r->top);
+                    try_snap_y(mi.rcWork.bottom, r->bottom);
+                }
+                if (state->snap_siblings != nullptr) {
+                    for (const auto* sib : *state->snap_siblings) {
+                        if (!sib || sib == state || !sib->hwnd || !IsWindowVisible(sib->hwnd)) continue;
+                        RECT sr{};
+                        if (!GetWindowRect(sib->hwnd, &sr)) continue;
+                        // Snap horizontally (gap = 8px scaled or flush).
+                        try_snap_x(sr.left, r->left);
+                        try_snap_x(sr.right, r->right);
+                        try_snap_x(sr.right + scale_px(8, state->dpi_percent), r->left);
+                        try_snap_x(sr.left - scale_px(8, state->dpi_percent), r->right);
+                        try_snap_y(sr.top, r->top);
+                        try_snap_y(sr.bottom, r->bottom);
+                        try_snap_y(sr.bottom + scale_px(8, state->dpi_percent), r->top);
+                        try_snap_y(sr.top - scale_px(8, state->dpi_percent), r->bottom);
+                    }
+                }
+                r->right = r->left + rw;
+                r->bottom = r->top + rh;
+                return TRUE;
             }
             return 0;
         }
@@ -239,6 +337,14 @@ LRESULT CALLBACK widget_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             if (const HitZone* hz = find_hit_zone(state, pt.x, pt.y)) {
                 return (hz->kind == WDE_ZONE_DRAG) ? HTCAPTION : HTCLIENT;
+            }
+            if ((state->flags & WDE_WIN_RESIZABLE) != 0u) {
+                const int32_t grip = scale_px(10, state->dpi_percent);
+                const bool on_r = pt.x >= (state->width - grip);
+                const bool on_b = pt.y >= (state->height - grip);
+                if (on_r && on_b) return HTBOTTOMRIGHT;
+                if (on_r) return HTRIGHT;
+                if (on_b) return HTBOTTOM;
             }
             return ((state->flags & WDE_WIN_DRAGGABLE) != 0u) ? HTCAPTION : HTCLIENT;
         }
@@ -430,6 +536,16 @@ void apply_window_bounds(NativeWindow* state, int32_t x, int32_t y, int32_t logi
     state->width = scale_px(logical_w, state->dpi_percent);
     state->height = scale_px(logical_h, state->dpi_percent);
     SetWindowPos(state->hwnd, nullptr, x, y, state->width, state->height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void apply_window_backdrop(NativeWindow* state, int32_t mode) {
+    if (state == nullptr || state->hwnd == nullptr) return;
+    state->backdrop_mode = mode;
+    // Windows 11 22H2+ DWM system backdrop (1=None, 2=MainWindow/Mica, 3=TransientWindow/Acrylic).
+    const int dwm_val = (mode == WDE_BACKDROP_ACRYLIC) ? 3 : ((mode == WDE_BACKDROP_MICA) ? 2 : 1);
+    DwmSetWindowAttribute(state->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &dwm_val, sizeof(dwm_val));
+    const int corner_pref = 2;  // DWMWCP_ROUND
+    DwmSetWindowAttribute(state->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref, sizeof(corner_pref));
 }
 
 void update_click_through_state(NativeWindow* state) {

@@ -1,0 +1,60 @@
+[widget]
+id = "power-pill"
+name = "Power & Net Pill"
+version = "0.1.0"
+schema_version = 1
+
+[window]
+x = 560
+y = 380
+width = 248
+height = 56
+transparent = true
+click_through = false
+always_on_top = false
+resizable = false
+frame = "pill"
+backdrop = "acrylic"
+
+[render]
+refresh_ms = 1000
+
+[capabilities]
+required = ["battery", "system.metrics"]
+optional = []
+
+[[element]]
+type = "ring"
+x = 30
+y = 28
+radius = 12
+thickness = 3.0
+start_deg = 0
+sweep_deg = 360
+color = [0.20, 0.28, 0.38, 0.75]
+
+[[element]]
+type = "ring"
+x = 30
+y = 28
+radius = 12
+thickness = 3.0
+start_deg = 0
+value = "battery"
+color = [0.34, 0.86, 0.64, 0.95]
+
+[[element]]
+type = "text"
+x = 52
+y = 11
+font_size = 12
+color = [0.94, 0.97, 1.0, 0.96]
+text = "BAT {{battery}}  •  {{theme}}"
+
+[[element]]
+type = "text"
+x = 52
+y = 30
+font_size = 10
+color = [0.64, 0.82, 0.92, 0.90]
+text = "DN {{net_down}}  UP {{net_up}}"

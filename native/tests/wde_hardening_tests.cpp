@@ -36,7 +36,7 @@ int main() {
     std::printf("=== Hiraeth C++ Hardening & ABI v4 Test Suite ===\n");
 
     // 1. ABI version & null safety
-    check(wde_abi_version() == 5u, "wde_abi_version() == 5");
+    check(wde_abi_version() == 6u, "wde_abi_version() == 6");
     check(wde_host_create(WDE_ADAPTER_LOW_POWER, nullptr) == WDE_ERR_INVALID_ARG, "wde_host_create(null) -> INVALID_ARG");
     check(wde_host_query_caps(nullptr) == 0u, "wde_host_query_caps(null) == 0");
     check(wde_window_create(nullptr, 0, 0, 100, 100, 0, nullptr, 0, nullptr) == WDE_ERR_INVALID_ARG, "wde_window_create(null) -> INVALID_ARG");
@@ -213,6 +213,19 @@ int main() {
     check(wde_manager_render(host) == WDE_OK, "wde_manager_render");
     check(wde_manager_handle_zone_click(host, 100) == WDE_OK && wde_manager_is_visible(host) == 0, "wde_manager close zone hides panel");
     wde_manager_destroy(host);
+
+    // 8b. Tracks A+B: custom menus, backdrop, snap toggle, battery, network, dark mode, autostart getter
+    const char* ml = "Toggle Feature";
+    check(wde_window_clear_menu_items(win) == WDE_OK &&
+          wde_window_add_menu_item(win, 7001, reinterpret_cast<const uint8_t*>(ml), static_cast<uint32_t>(std::strlen(ml)), 1) == WDE_OK,
+          "per-widget custom menu items registered");
+    check(wde_window_set_backdrop(win, WDE_BACKDROP_ACRYLIC) == WDE_OK, "wde_window_set_backdrop(ACRYLIC)");
+    check(wde_window_set_snap_enabled(host, 1) == WDE_OK, "wde_window_set_snap_enabled(1)");
+    int32_t bp=0, bc=0, bh=0, nd=0, nu=0;
+    check(wde_sys_get_battery(&bp, &bc, &bh) == WDE_OK && bp >= 0 && bp <= 100, "wde_sys_get_battery valid range");
+    check(wde_sys_get_network_kbps(&nd, &nu) == WDE_OK && nd >= 0 && nu >= 0, "wde_sys_get_network_kbps valid range");
+    check(wde_sys_is_dark_mode() == 0 || wde_sys_is_dark_mode() == 1, "wde_sys_is_dark_mode boolean");
+    check(wde_sys_get_autostart() == 0 || wde_sys_get_autostart() == 1, "wde_sys_get_autostart boolean");
 
     // 9. Exe dir provider
     uint8_t exe_buf[512]{};

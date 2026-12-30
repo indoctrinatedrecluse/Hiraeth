@@ -1,0 +1,67 @@
+[widget]
+id = "focus-glow"
+name = "Focus Glow Card"
+version = "0.1.0"
+schema_version = 1
+
+[window]
+x = 560
+y = 480
+width = 248
+height = 88
+transparent = true
+click_through = false
+always_on_top = false
+resizable = true
+frame = "glow"
+
+[render]
+refresh_ms = 1000
+
+[capabilities]
+required = ["clock"]
+optional = []
+
+[[element]]
+type = "grad_rect"
+x = 5
+y = 5
+w = 238
+h = 78
+radius = 14
+color = [0.06, 0.10, 0.16, 0.88]
+color1 = [0.04, 0.06, 0.10, 0.92]
+
+[[element]]
+type = "ring"
+x = 42
+y = 44
+radius = 22
+thickness = 3.5
+start_deg = 0
+sweep_deg = 270
+color = [0.22, 0.82, 0.96, 0.92]
+
+[[element]]
+type = "text"
+x = 76
+y = 18
+font_size = 10.5
+color = [0.46, 0.84, 0.96, 0.92]
+text = "FOCUS MODE  •  GLOW FRAME"
+
+[[element]]
+type = "text"
+x = 76
+y = 36
+font_size = 22
+color = [0.95, 0.98, 1.0, 0.98]
+text = "{{time}}"
+
+[[element]]
+type = "text"
+x = 76
+y = 64
+font_size = 10
+color = [0.68, 0.78, 0.90, 0.82]
+text = "{{date}}  •  Right-click to edit"

@@ -19,6 +19,14 @@ void sys_get_metrics(
     int32_t& ram_used_mb,
     int32_t& ram_total_mb);
 
+void sys_get_battery(int32_t& percent, int32_t& charging, int32_t& has_battery);
+void sys_get_network_kbps(int32_t& down_kbps, int32_t& up_kbps);
+bool sys_is_dark_mode();
+bool sys_open_shell_utf8(const uint8_t* target_utf8, uint32_t len);
+bool sys_get_autostart();
+bool sys_set_autostart(bool enabled);
+bool sys_acquire_single_instance();
+
 uint64_t sys_monotonic_ms();
 void sys_sleep_ms(uint32_t ms);
 

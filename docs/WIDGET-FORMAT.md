@@ -51,9 +51,9 @@ text = "{{time}}"
 | Section | Fields | Notes |
 |---|---|---|
 | `[widget]` | `id` (required), `name`, `version`, `schema_version` (`1`) | `id` keys the unified per-widget state store (`[widget.<id>]`). |
-| `[window]` | `x`, `y`, `width`, `height`, `transparent`, `click_through`, `always_on_top` | Width/height are **logical pixels** scaled automatically per monitor DPI. |
+| `[window]` | `x`, `y`, `width`, `height`, `transparent`, `click_through`, `always_on_top`, `resizable`, `frame`, `backdrop` | Width/height are **logical pixels** scaled automatically per monitor DPI. `frame`: `"none"` / `"glass"` / `"glow"` / `"pill"` / `"minimal"`. `backdrop`: `"none"` / `"acrylic"` / `"mica"` (DWM, Win11 22H2+). |
 | `[render]` | `refresh_ms` (min `100`) | Clamped to protect battery/CPU. |
-| `[capabilities]` | `required = [...]`, `optional = [...]` | Only `clock` and `system.metrics` are auto-granted; all others require explicit user grant. |
+| `[capabilities]` | `required = [...]`, `optional = [...]` | Only `clock`, `system.metrics`, and `battery` are auto-granted; all others require explicit user grant (live-toggleable in the Manager Panel). |
 | `[[element]]` | See element types below | Max `64` elements per widget. |
 
 ## Element Types (`[[element]]`)
@@ -65,16 +65,17 @@ Every element also supports optional `opacity = 0.0..1.0` and `clip = [x, y, w, 
 | `round_rect` | `x`, `y`, `w`, `h`, `radius`, `color`, optional `border_w`, `color1` (border RGBA) |
 | `grad_rect` | `x`, `y`, `w`, `h`, `radius`, `color` (top), `color1` (bottom) |
 | `line` | `x`, `y`, `x1`, `y1`, `thickness`, `color` |
-| `bar` | `x`, `y`, `w`, `h`, `radius`, `color`, `value` (`"cpu"` or `"ram"`) |
-| `ring` | `x` (cx), `y` (cy), `radius`, `thickness`, `start_deg`, `sweep_deg` (or `value = "cpu"\|"ram"`), `color` |
+| `bar` | `x`, `y`, `w`, `h`, `radius`, `color`, `value` (`"cpu"`, `"ram"`, or `"battery"`) |
+| `ring` | `x` (cx), `y` (cy), `radius`, `thickness`, `start_deg`, `sweep_deg` (or `value = "cpu"\|"ram"\|"battery"`), `color` |
 | `text` | `x`, `y`, `font_size` (`6..96`), `color`, `text` (template, max `256` bytes) |
 
 ## Capabilities & Template Tokens
 
 | Capability | Tokens / Values | Default Grant |
 |---|---|---|
-| `clock` | `{{time}}`, `{{date}}` | Auto-granted if declared |
-| `system.metrics` | `{{cpu}}`, `{{ram}}`, `{{ram_used}}`, `{{ram_total}}`, `value = "cpu"\|"ram"` | Auto-granted if declared |
+| `clock` | `{{time}}`, `{{date}}`, `{{theme}}` (`Dark`/`Light`) | Auto-granted if declared |
+| `system.metrics` | `{{cpu}}`, `{{ram}}`, `{{ram_used}}`, `{{ram_total}}`, `{{net_down}}`, `{{net_up}}`, `value = "cpu"\|"ram"` | Auto-granted if declared |
+| `battery` | `{{battery}}`, `value = "battery"` | Auto-granted if declared |
 | `filesystem.read` | Reserved (host-mediated) | Denied by default |
 | `network` | `{{network.status}}`, `{{network.ip}}` | Denied by default (`[denied:network]`) |
 | `media` | Reserved (SMTC) | Denied by default |
@@ -101,14 +102,21 @@ All built-in and plugin widgets share one per-ID state file:
 [widget.clock]
 x=40
 y=40
+w=320
+h=148
 enabled=1
-flags=19
+flags=83
 opacity=1
 monitor_id=\\.\DISPLAY1
 ```
+
+State saves are written atomically via `.tmp` + `FlushFileBuffers` + `MoveFileExW`.
 
 ## Hot Reload & Controls
 
 - Editing any `plugins/<id>/widget.toml` reloads automatically on the next tick.
 - Adding or removing plugin folders takes effect via **Tray → Reload Plugins**, **Right-Click → Reload Plugins**, or **Manager Panel → Reload Plugins**.
+- Per-widget custom right-click menus are populated automatically for plugins (`Edit widget.toml`, `Open Plugin Folder`, `Hide This Widget`) and can be registered by built-ins (e.g., Clock's `24-Hour Format` and `Show Seconds` toggles).
+- Resizable widgets (`resizable = true`) expose right/bottom/corner drag handles with a minimum logical size of `120×64` and persist `w`/`h`.
+- Dragged widgets snap magnetically to monitor work-area edges and sibling widgets.
 - Global hotkeys: **`Ctrl+Alt+Shift+M`** toggles the Widget Manager Panel; **`Ctrl+Alt+Shift+R`** resets click-through on all widgets.
