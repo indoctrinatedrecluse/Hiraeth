@@ -83,6 +83,7 @@ struct WidgetHost {
     int32_t manager_docs_section = 0;
     int32_t manager_docs_scroll = 0;
     std::vector<WidgetWindow*> windows;
+    std::vector<WidgetRenderer*> renderers;
     std::vector<wde::NativeWindow*> snap_windows;
     bool snap_enabled = true;
     std::vector<wde::SwapChainTarget*> targets;
@@ -104,6 +105,13 @@ struct WidgetRenderer {
     WidgetWindow* window = nullptr;
     wde::SwapChainTarget target;
 };
+
+template <typename T>
+void ensure_slot(std::vector<T>& v) {
+    if (v.size() == v.capacity()) {
+        v.reserve(std::max<size_t>(8u, v.capacity() * 2u));
+    }
+}
 
 struct WidgetScene {
     std::vector<uint8_t> bytes;
@@ -246,6 +254,7 @@ WDE_API int32_t WDE_CALL wde_host_create(uint32_t adapter_flags, WidgetHost** ou
 
         std::string err;
         if (!host->backend->initialize(host->adapter_flags, &host->log, err)) {
+            wde::unregister_reset_hotkey();
             set_error(nullptr, err);
             return WDE_ERR_D3D12;
         }
@@ -455,6 +464,13 @@ WDE_API void WDE_CALL wde_host_destroy(WidgetHost* host) {
             }
         }
         wde::unregister_reset_hotkey();
+        // Destroy any renderers/windows the caller left behind before tearing down the backend.
+        while (!host->renderers.empty()) {
+            wde_renderer_destroy(host->renderers.back());
+        }
+        while (!host->windows.empty()) {
+            wde_window_destroy(host->windows.back());
+        }
         if (host->backend) {
             host->backend->shutdown();
         }
@@ -500,6 +516,9 @@ WDE_API int32_t WDE_CALL wde_window_create(
         if (title_utf8 != nullptr && title_len > 0u) {
             w->win.title_utf8.assign(reinterpret_cast<const char*>(title_utf8), title_len);
         }
+        // Reserve with amortized doubling before creating the HWND so bad_alloc cannot leak it.
+        ensure_slot(host->windows);
+        ensure_slot(host->snap_windows);
         if (wde::create_widget_hwnd(&w->win, w->win.title_utf8) == nullptr) {
             set_error(host, "CreateWindowExW failed");
             return WDE_ERR_WIN32;
@@ -739,16 +758,22 @@ WDE_API int32_t WDE_CALL wde_renderer_attach(WidgetHost* host, WidgetWindow* win
         ren->window = win;
         ren->target.opacity = win->win.opacity;
         const float dpi_scale = static_cast<float>(wde::get_window_dpi_percent(win->win.hwnd)) / 100.0f;
+        ensure_slot(host->targets);
+        ensure_slot(host->renderers);
         std::string err;
         if (!host->backend->create_target(&ren->target, win->win.hwnd, static_cast<uint32_t>(win->win.width), static_cast<uint32_t>(win->win.height), dpi_scale, err)) {
             set_error(host, err);
             return WDE_ERR_D3D12;
         }
-        win->attached_renderer = ren.get();
         host->targets.push_back(&ren->target);
+        host->renderers.push_back(ren.get());
+        win->attached_renderer = ren.get();
         clear_error(host);
         *out_ren = ren.release();
         return WDE_OK;
+    } catch (const std::bad_alloc&) {
+        set_error(host, "wde_renderer_attach: out of memory");
+        return WDE_ERR_OUT_OF_MEMORY;
     } catch (const std::exception& ex) {
         set_error(host, std::string("wde_renderer_attach: ") + ex.what());
         return WDE_ERR_INTERNAL;
@@ -790,11 +815,26 @@ WDE_API int32_t WDE_CALL wde_renderer_upload_texture_rgba8(
 
 WDE_API int32_t WDE_CALL wde_renderer_destroy_texture(WidgetHost* host, uint32_t tex_id) {
     if (host == nullptr || !host->backend) return WDE_ERR_INVALID_ARG;
-    return host->backend->destroy_texture(tex_id) ? WDE_OK : WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (!host->backend->destroy_texture(tex_id)) {
+        set_error(host, "wde_renderer_destroy_texture: texture id not found");
+        return WDE_ERR_INVALID_ARG;
+    }
+    // Drop cached scene byte signatures and force a repaint so images referencing
+    // the removed texture cannot linger via stale pending instances.
+    for (auto* t : host->targets) {
+        if (t != nullptr) {
+            t->last_scene.clear();
+            t->dirty = true;
+        }
+    }
+    clear_error(host);
+    return WDE_OK;
 }
 
 WDE_API int32_t WDE_CALL wde_renderer_submit_scene(WidgetRenderer* ren, const uint8_t* cmd_bytes, uint32_t byte_len) {
     if (ren == nullptr || ren->host == nullptr || !ren->host->backend) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(ren->host)) return WDE_ERR_WRONG_THREAD;
     std::string err;
     if (!ren->host->backend->decode_scene(&ren->target, cmd_bytes, byte_len, err)) {
         set_error(ren->host, err);
@@ -806,6 +846,7 @@ WDE_API int32_t WDE_CALL wde_renderer_submit_scene(WidgetRenderer* ren, const ui
 
 WDE_API int32_t WDE_CALL wde_renderer_present(WidgetRenderer* ren, uint32_t sync_interval) {
     if (ren == nullptr || ren->host == nullptr || !ren->host->backend) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(ren->host)) return WDE_ERR_WRONG_THREAD;
     std::string err;
     const int32_t rc = ren->host->backend->present_target(&ren->target, sync_interval, err);
     if (rc < 0) {
@@ -884,6 +925,8 @@ WDE_API void WDE_CALL wde_renderer_destroy(WidgetRenderer* ren) {
             ren->host->backend->drain_gpu();
             auto& v = ren->host->targets;
             v.erase(std::remove(v.begin(), v.end(), &ren->target), v.end());
+            auto& rs = ren->host->renderers;
+            rs.erase(std::remove(rs.begin(), rs.end(), ren), rs.end());
             ren->host->backend->destroy_target_resources(&ren->target);
         }
         delete ren;
@@ -1153,6 +1196,17 @@ WDE_API int32_t WDE_CALL wde_plugins_scan(WidgetHost* host, const uint8_t* dir_u
 
 WDE_API int32_t WDE_CALL wde_plugins_count(WidgetHost* host) {
     return (host != nullptr) ? host->plugins.count() : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_plugins_min_refresh_ms(WidgetHost* host) {
+    if (host == nullptr) return 1000;
+    uint32_t min_ms = 1000u;
+    for (int32_t i = 0; i < host->plugins.count(); ++i) {
+        const auto* pm = host->plugins.get(i);
+        if (!pm || !pm->enabled) continue;
+        if (pm->refresh_ms < min_ms) min_ms = pm->refresh_ms;
+    }
+    return static_cast<int32_t>(std::clamp<uint32_t>(min_ms, wde::kMinRefreshMs, 1000u));
 }
 
 WDE_API int32_t WDE_CALL wde_plugin_get_info_utf8(WidgetHost* host, int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len) {

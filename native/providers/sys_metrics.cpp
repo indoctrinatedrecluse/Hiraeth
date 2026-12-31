@@ -329,6 +329,41 @@ bool sys_read_file_utf8(const uint8_t* path_utf8, uint32_t path_len, uint8_t* bu
     return true;
 }
 
+bool sys_read_file_all_utf8(const std::string& path_utf8, std::string& out_text, size_t max_bytes) {
+    out_text.clear();
+    const std::wstring wpath = utf8_to_wide(reinterpret_cast<const uint8_t*>(path_utf8.data()),
+                                            static_cast<uint32_t>(path_utf8.size()));
+    if (wpath.empty()) return false;
+    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || static_cast<uint64_t>(sz.QuadPart) > max_bytes) {
+        CloseHandle(h);
+        return false;
+    }
+    const size_t initial_cap = static_cast<size_t>(sz.QuadPart);
+    out_text.reserve(initial_cap);
+    uint8_t chunk[16384];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, chunk, static_cast<DWORD>(sizeof(chunk)), &got, nullptr)) {
+            CloseHandle(h);
+            out_text.clear();
+            return false;
+        }
+        if (got == 0) break;
+        if (out_text.size() + got > max_bytes) {
+            CloseHandle(h);
+            out_text.clear();
+            return false;
+        }
+        out_text.append(reinterpret_cast<const char*>(chunk), got);
+    }
+    CloseHandle(h);
+    return true;
+}
+
 bool sys_get_state_path_utf8(uint8_t* buf, uint32_t cap, uint32_t& out_len) {
     wchar_t local_app[MAX_PATH]{};
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);

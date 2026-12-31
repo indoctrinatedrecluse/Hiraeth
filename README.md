@@ -14,7 +14,7 @@
 
 Hiraeth is a native Windows x64 desktop widget engine in the spirit of Rainmeter, built deliberately on **Sailfin** and **Direct3D 12** (with Microsoft's **D3DX12** helpers and **DirectComposition**).
 
-The core philosophy is **explicit separation of authority**: Sailfin owns application orchestration, event-driven scheduling, policy, and first-party widgets, while a C++20 native backend behind a narrow, scalar-only **C ABI v7** façade owns COM interfaces, Win32 HWNDs, DirectComposition visual trees with batched commits, right-sized per-target upload buffers, GPU fences, resource lifetimes, DirectWrite glyph rasterization, the shared `widget.toml` v1 validator, and sandboxed declarative plugin execution. Third-party widgets run through the capability-enforced `widget.toml` v1 contract and an optional sandboxed `.hscript` behavior script rather than executing arbitrary native code, and the engine dogfoods its own D3D12 pipeline to render its interactive Widget Manager Panel with searchable sectionized widget-authoring Docs.
+The core philosophy is **explicit separation of authority**: Sailfin owns application orchestration, event-driven scheduling, policy, and first-party widgets, while a C++20 native backend behind a narrow, scalar-only **C ABI v8** façade owns COM interfaces, Win32 HWNDs, DirectComposition visual trees with batched commits, right-sized per-target upload buffers, GPU fences, resource lifetimes, DirectWrite glyph rasterization, the shared `widget.toml` v1 validator, and sandboxed declarative plugin execution. Third-party widgets run through the capability-enforced `widget.toml` v1 contract and an optional sandboxed `.hscript` behavior script rather than executing arbitrary native code, and the engine dogfoods its own D3D12 pipeline to render its interactive Widget Manager Panel with searchable sectionized widget-authoring Docs.
 
 ## Scope
 
@@ -40,7 +40,7 @@ The core philosophy is **explicit separation of authority**: Sailfin owns applic
 | Layer | Technology | Role |
 |---|---|---|
 | Host & policy language | Sailfin `0.12.0` (`x86_64-pc-windows-msvc`) | Application core, event-driven scheduler, built-in widgets, and effect-checked FFI caller |
-| Native boundary | C ABI v7 (`renderer_api.h`) + `IRenderBackend` | Opaque handles, scalar primitives, UTF-8 byte spans, flat `'WDE2'` command buffers, present batching/render stats, pull-based events and logs |
+| Native boundary | C ABI v8 (`renderer_api.h`) + `IRenderBackend` | Opaque handles, scalar primitives, UTF-8 byte spans, flat `'WDE2'` command buffers, present batching/render stats, pull-based events and logs |
 | Native backend | C++20 (MSVC `14.52`, `/W4 /permissive-`) | Owns COM objects, lifetimes, exceptions, thread affinity, shared manifest validator, behavior-script VM, docs index, plugins, state store, and platform integration |
 | Graphics API | Direct3D 12 + DXGI 1.6 | Single shared low-power device, direct queue, fence-tracked 2-frame command/upload rings, batched DirectComposition commits, geometric per-target upload-buffer sizing, descriptors, PSOs, and barriers |
 | D3D12 helpers | Microsoft `DirectX-Headers` (`d3dx12*.h` `v1.613.1`) | Vendored header-only helpers matched to inbox Windows 11 SDK `10.0.26100.0` |
@@ -68,7 +68,7 @@ flowchart TB
         Builtins --> ABIWrap
     end
 
-    ABI["C ABI v7 Boundary (renderer_api.h)<br/>Opaque handles • Scalars • UTF-8 spans • 'WDE2' command stream • Batch/Stats APIs"]
+    ABI["C ABI v8 Boundary (renderer_api.h)<br/>Opaque handles • Scalars • UTF-8 spans • 'WDE2' command stream • Batch/Stats APIs"]
     ABIWrap --> ABI
 
     subgraph Native["C++20 Native Backend (wde_native.dll)"]
@@ -122,7 +122,7 @@ Data collection cadence is decoupled from GPU presentation. Static widgets submi
 ```mermaid
 sequenceDiagram
     participant Sched as Sailfin Scheduler
-    participant Facade as C ABI v7 Facade
+    participant Facade as C ABI v8 Facade
     participant Win as Win32 / DComp
     participant GPU as D3D12 Backend
     participant DWM as Windows DWM

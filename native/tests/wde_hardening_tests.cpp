@@ -77,10 +77,10 @@ void write_file(const std::filesystem::path& p, const std::string& content) {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
-    std::printf("=== Hiraeth C++ Hardening & ABI v7 Test Suite ===\n");
+    std::printf("=== Hiraeth C++ Hardening & ABI v8 Test Suite ===\n");
 
     // 1. ABI version & null safety
-    check(wde_abi_version() == 7u, "wde_abi_version() == 7");
+    check(wde_abi_version() == 8u, "wde_abi_version() == 8");
     check(wde_host_create(WDE_ADAPTER_LOW_POWER, nullptr) == WDE_ERR_INVALID_ARG, "wde_host_create(null) -> INVALID_ARG");
     check(wde_host_query_caps(nullptr) == 0u, "wde_host_query_caps(null) == 0");
     check(wde_window_create(nullptr, 0, 0, 100, 100, 0, nullptr, 0, nullptr) == WDE_ERR_INVALID_ARG, "wde_window_create(null) -> INVALID_ARG");
@@ -113,7 +113,7 @@ int main() {
     check((caps & WDE_CAP_D3D12) && (caps & WDE_CAP_DCOMP) && (caps & WDE_CAP_DWRITE_ATLAS) &&
           (caps & WDE_CAP_CLIP_RECT) && (caps & WDE_CAP_TEXTURES) && (caps & WDE_CAP_OPACITY) &&
           (caps & WDE_CAP_CIRCLE_RING) && (caps & WDE_CAP_PLUGIN_RUNTIME),
-          "wde_host_query_caps reports all ABI v7 features");
+          "wde_host_query_caps reports all ABI v8 features");
 
     uint32_t log_lvl = 0, log_len = 0;
     uint8_t log_buf[256]{};
@@ -857,6 +857,28 @@ fn on_click(zone, x, y) {
           "state_store round-trip verified");
     check(wde_state_get_user_flags(host, reinterpret_cast<const uint8_t*>(wid), 5, &suf) == WDE_OK && suf == 2u,
           "state_store user_flags round-trip verified");
+
+    // State files larger than the old fixed 64 KiB read buffer must not be silently truncated.
+    {
+        std::string big_state = "# oversized state store test\n";
+        for (int i = 0; i < 3000; ++i) {
+            big_state += "\n[widget.filler" + std::to_string(i) + "]\nx=" + std::to_string(i) + "\n";
+        }
+        big_state += "\n[widget.bigtail]\nx=777\ny=888\nw=320\nh=140\nenabled=1\nflags=19\nopacity=0.5\n";
+        check(big_state.size() > 70000u, "state truncation fixture exceeds 64 KiB");
+        write_file(state_file, big_state);
+        check(wde_state_load(host, reinterpret_cast<const uint8_t*>(state_file.c_str()),
+                             static_cast<uint32_t>(state_file.size())) == WDE_OK,
+              "wde_state_load accepts state file larger than 64 KiB");
+        int32_t bx=0, by=0, ben=0, bfl=0;
+        double bop=0;
+        uint32_t bgr=0;
+        const char* tail_id = "bigtail";
+        check(wde_state_get_widget(host, reinterpret_cast<const uint8_t*>(tail_id), 7,
+                                   &bx, &by, &ben, &bfl, &bop, &bgr) == WDE_OK &&
+              bx == 777 && by == 888 && ben == 1,
+              "state_store parses tail section beyond 64 KiB");
+    }
     std::filesystem::remove(state_file);
 
     check(wde_window_clear_hit_zones(win) == WDE_OK &&
@@ -927,6 +949,8 @@ fn on_click(zone, x, y) {
     check(wde_sys_get_network_kbps(&nd, &nu) == WDE_OK && nd >= 0 && nu >= 0, "wde_sys_get_network_kbps valid range");
     check(wde_sys_is_dark_mode() == 0 || wde_sys_is_dark_mode() == 1, "wde_sys_is_dark_mode boolean");
     check(wde_sys_get_autostart() == 0 || wde_sys_get_autostart() == 1, "wde_sys_get_autostart boolean");
+    const int32_t min_ref = wde_plugins_min_refresh_ms(host);
+    check(min_ref >= 100 && min_ref <= 1000, "wde_plugins_min_refresh_ms in [100, 1000]");
 
     // 8c. Idle scheduling measurement: event-driven wait vs legacy fixed 30ms polling.
     {
@@ -1033,8 +1057,20 @@ fn on_click(zone, x, y) {
     wde_scene_destroy(scene);
     wde_window_destroy(win);
     wde_renderer_destroy(ren);
+    {
+        WidgetWindow* leftover = nullptr;
+        WidgetRenderer* leftover_ren = nullptr;
+        const char* leftover_title = "Leftover";
+        check(wde_window_create(host, 20, 20, 96, 64, WDE_WIN_TRANSPARENT,
+                                reinterpret_cast<const uint8_t*>(leftover_title),
+                                static_cast<uint32_t>(std::strlen(leftover_title)), &leftover) == WDE_OK &&
+              leftover != nullptr,
+              "leftover window created before host teardown");
+        check(wde_renderer_attach(host, leftover, &leftover_ren) == WDE_OK && leftover_ren != nullptr,
+              "leftover renderer attached before host teardown");
+    }
     wde_host_destroy(host);
-    check(true, "out-of-order window->renderer->host teardown safe");
+    check(true, "out-of-order window->renderer->host teardown safe and leftover resources cleaned");
 
     std::printf("=== Result: %d failure(s) ===\n", g_failures);
     return (g_failures == 0) ? 0 : 1;

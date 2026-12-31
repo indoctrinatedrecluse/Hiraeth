@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <string>
 
 namespace wde {
 
@@ -36,6 +37,7 @@ bool sys_get_exe_dir_utf8(uint8_t* buf, uint32_t cap, uint32_t& out_len);
 
 bool sys_write_file_utf8(const uint8_t* path_utf8, uint32_t path_len, const uint8_t* data, uint32_t data_len);
 bool sys_read_file_utf8(const uint8_t* path_utf8, uint32_t path_len, uint8_t* buf, uint32_t cap, uint32_t& out_len);
+bool sys_read_file_all_utf8(const std::string& path_utf8, std::string& out_text, size_t max_bytes = 1024u * 1024u);
 bool sys_get_state_path_utf8(uint8_t* buf, uint32_t cap, uint32_t& out_len);
 
 }  // namespace wde

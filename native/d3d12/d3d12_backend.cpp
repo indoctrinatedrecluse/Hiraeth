@@ -865,7 +865,6 @@ bool D3D12DeviceContext::commit_composition_locked(bool force, const char* op, s
 
     const uint32_t pending = composition_pending_presents_;
     const HRESULT hr = dcomp_device_->Commit();
-    composition_commit_count_++;
     composition_dirty_ = false;
     composition_pending_presents_ = 0;
     if (FAILED(hr)) {
@@ -873,6 +872,7 @@ bool D3D12DeviceContext::commit_composition_locked(bool force, const char* op, s
         log_msg(kLogWarn, err_out);
         return false;
     }
+    composition_commit_count_++;
     if (pending > 1u) {
         composition_coalesced_count_ += pending - 1u;
     }

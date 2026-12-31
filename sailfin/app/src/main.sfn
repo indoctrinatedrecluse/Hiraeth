@@ -1,5 +1,5 @@
 // sailfin/app/src/main.sfn
-// Hiraeth — ABI v7 Complete:
+// Hiraeth — ABI v8 Complete:
 //   • Resizable, magnetically-snapping, DPI-scaled widgets with custom right-click menus
 //   • Battery, Network KB/s, Dark/Light theme, Shell open, Atomic state saves, Single-Instance mutex
 //   • Persisted per-widget user_flags (Clock 12h/24h & show-seconds toggles)
@@ -56,6 +56,7 @@ import {
     sys_get_exe_dir_utf8,
     sys_get_state_path_utf8,
     plugins_count,
+    plugins_min_refresh_ms,
     plugin_get_info_utf8,
     plugin_get_denied_count,
     plugin_check_hot_reload,
@@ -244,13 +245,13 @@ fn main() -> i32 ![io] {
     }
 
     if self_test {
-        print("=== Hiraeth Full Suite Self-Test (ABI v7) ===");
+        print("=== Hiraeth Full Suite Self-Test (ABI v8) ===");
     } else {
-        print("=== Hiraeth Desktop Widget Engine (ABI v7) ===");
+        print("=== Hiraeth Desktop Widget Engine (ABI v8) ===");
     }
 
-    if abi_version() != 7 {
-        print.err("Expected ABI version 7");
+    if abi_version() != 8 {
+        print.err("Expected ABI version 8");
         return 1;
     }
 
@@ -403,6 +404,7 @@ fn main() -> i32 ![io] {
     let mut disp_ram: f64 = target_ram;
     let mut disp_bat: f64 = target_bat;
     let mut anim_active: boolean = false;
+    let mut last_anim_ms: i64 = 0;
 
     let _ = host_begin_present_batch(host);
     let _ = render_clock_widget(scene, ren_clock,
@@ -578,13 +580,13 @@ fn main() -> i32 ![io] {
         let final_u: i32 = sailfin_intrinsic_pointer_read_i32(hs_upload);
         print("  Final render stats: targets=" + int_to_string(final_t as i64) + " presents=" + int_to_string(final_p as i64) + " dcomp_commits=" + int_to_string(final_c as i64) + " coalesced=" + int_to_string(final_k as i64) + " upload_bytes=" + int_to_string(final_u as i64));
         if exit_code == 0 {
-            print("=== FULL SUITE SELF-TEST PASSED (ABI v7) ===");
+            print("=== FULL SUITE SELF-TEST PASSED (ABI v8) ===");
         }
     } else {
         print("Running 10 unified widgets + System Tray (drag/snap/resize, right-click menus, Ctrl+Alt+Shift+M = Manager)...");
         let mut running: boolean = true;
         let mut last_sec: i32 = -1;
-        let mut last_tick_ms: i64 = sys_monotonic_ms();
+        let mut next_tick_ms: i64 = 0;
 
         loop {
             if !running { break; }
@@ -604,7 +606,7 @@ fn main() -> i32 ![io] {
                 } else if kind == 10 {
                     let _ = renderer_recover_device(host);
                     last_sec = -1;
-                    last_tick_ms = 0;
+                    next_tick_ms = 0;
                 } else if kind == 16 && wid == id_clock_win {
                     if ea == 7001 { clock_24h = !clock_24h; }
                     if ea == 7002 { clock_secs = !clock_secs; }
@@ -640,13 +642,16 @@ fn main() -> i32 ![io] {
                             let _ = renderer_present(ren_pomo, 0);
                         }
                         last_sec = -1;
-                        last_tick_ms = 0;
+                        next_tick_ms = 0;
                     }
                 }
             }
 
-            // Smooth one-shot animation step (stops automatically once all values settle).
-            if anim_active {
+            let now_ms: i64 = sys_monotonic_ms();
+
+            // Smooth one-shot animation step (frame-rate gated at ~30 ms; stops once settled).
+            if anim_active && (now_ms - last_anim_ms) >= 30 {
+                last_anim_ms = now_ms;
                 disp_cpu = anim_lerp_step(disp_cpu, target_cpu, 0.28, 0.25);
                 disp_ram = anim_lerp_step(disp_ram, target_ram, 0.28, 0.25);
                 disp_bat = anim_lerp_step(disp_bat, target_bat, 0.28, 0.25);
@@ -671,11 +676,15 @@ fn main() -> i32 ![io] {
                 }
             }
 
-            let now_ms: i64 = sys_monotonic_ms();
-            if (now_ms - last_tick_ms) >= 250 {
-                last_tick_ms = now_ms;
+            if now_ms >= next_tick_ms {
                 let _ = sys_get_local_time(yr_p as *i32, mo_p as *i32, dy_p as *i32, hr_p as *i32, mn_p as *i32, sc_p as *i32, ms_p as *i32);
                 let cur_sec: i32 = sailfin_intrinsic_pointer_read_i32(sc_p);
+                let cur_ms: i32 = sailfin_intrinsic_pointer_read_i32(ms_p);
+                let min_plug_ms: i32 = plugins_min_refresh_ms(host);
+                let mut next_wait: i64 = (1000 - (cur_ms as i64)) + 5;
+                if next_wait < 20 { next_wait = 20; }
+                if next_wait > (min_plug_ms as i64) { next_wait = min_plug_ms as i64; }
+                next_tick_ms = now_ms + next_wait;
                 if cur_sec != last_sec {
                     last_sec = cur_sec;
                     let _ = plugin_check_hot_reload(host);
@@ -690,6 +699,9 @@ fn main() -> i32 ![io] {
                     if !anim_is_settled(disp_cpu, target_cpu, 0.25) ||
                        !anim_is_settled(disp_ram, target_ram, 0.25) ||
                        !anim_is_settled(disp_bat, target_bat, 0.25) {
+                        if !anim_active {
+                            last_anim_ms = now_ms;
+                        }
                         anim_active = true;
                     }
 
@@ -747,14 +759,17 @@ fn main() -> i32 ![io] {
             let _ = host_end_present_batch(host);
             if !running { break; }
             let wake_now_ms: i64 = sys_monotonic_ms();
-            let due_tick_ms: i64 = last_tick_ms + 250;
             let mut wake_delay: i64 = 0;
-            if due_tick_ms > wake_now_ms {
-                wake_delay = due_tick_ms - wake_now_ms;
+            if next_tick_ms > wake_now_ms {
+                wake_delay = next_tick_ms - wake_now_ms;
             }
-            if wake_delay > 250 { wake_delay = 250; }
+            if wake_delay > 1005 { wake_delay = 1005; }
             if anim_active {
-                if wake_delay > 30 { wake_delay = 30; }
+                let mut anim_rem: i64 = 0;
+                if (last_anim_ms + 30) > wake_now_ms {
+                    anim_rem = (last_anim_ms + 30) - wake_now_ms;
+                }
+                if anim_rem < wake_delay { wake_delay = anim_rem; }
             }
             if wake_delay > 0 {
                 let _ = host_wait_for_work(host, wake_delay as i32);

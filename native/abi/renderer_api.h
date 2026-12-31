@@ -1,4 +1,4 @@
-/* renderer_api.h — ABI v7 (hardened, extensible scalar + opaque-handle + flat-buffer contract) */
+/* renderer_api.h — ABI v8 (hardened, extensible scalar + opaque-handle + flat-buffer contract) */
 #pragma once
 
 #include <stdint.h>
@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define WDE_ABI_VERSION 7u
+#define WDE_ABI_VERSION 8u
 
 /* Opaque handles — C++ owns all native lifetimes, Win32 HWNDs, and COM interfaces. */
 typedef struct WidgetHost     WidgetHost;
@@ -157,9 +157,10 @@ WDE_API uint32_t WDE_CALL wde_abi_version(void);
 WDE_API int32_t  WDE_CALL wde_host_create(uint32_t adapter_flags, WidgetHost** out_host);
 WDE_API uint32_t WDE_CALL wde_host_query_caps(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_host_pump_messages(WidgetHost* host);
-/* Optional event-driven scheduling: blocks on the Win32 input queue until a real
- * window/tray/hotkey message arrives, a queued host event is already ready, or
- * timeout_ms elapses. Does not dispatch messages; call wde_host_pump_messages() next. */
+/* Optional event-driven scheduling: blocks on the Win32 input queue until a host
+ * event is queued, a harmless Win32 message is pumped internally, or timeout_ms
+ * elapses. Returns WDE_OK when host->events is non-empty, WDE_STATUS_TIMEOUT on
+ * deadline expiry. Any pumped window messages are also visible via poll_event. */
 WDE_API int32_t  WDE_CALL wde_host_wait_for_work(WidgetHost* host, int32_t timeout_ms);
 /* Cumulative host wait diagnostics: calls, early/ready wakes, timeouts, waited ms. */
 WDE_API int32_t  WDE_CALL wde_host_get_wait_stats(
@@ -354,6 +355,7 @@ WDE_API int32_t  WDE_CALL wde_sys_get_state_path_utf8(uint8_t* buf, uint32_t cap
 /* M6–M7 Declarative plugin platform, capability enforcement & hot reload. */
 WDE_API int32_t  WDE_CALL wde_plugins_scan(WidgetHost* host, const uint8_t* dir_utf8, uint32_t dir_len);
 WDE_API int32_t  WDE_CALL wde_plugins_count(WidgetHost* host);
+WDE_API int32_t  WDE_CALL wde_plugins_min_refresh_ms(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_plugin_get_info_utf8(WidgetHost* host, int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len);
 WDE_API int32_t  WDE_CALL wde_plugin_get_id_utf8(WidgetHost* host, int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len);
 WDE_API int32_t  WDE_CALL wde_plugin_get_layout(WidgetHost* host, int32_t index, int32_t* out_x, int32_t* out_y, int32_t* out_w, int32_t* out_h, int32_t* out_flags);

@@ -58,15 +58,10 @@ bool StateStore::load(const std::string& path_utf8) {
     path_ = path_utf8;
     entries_.clear();
 
-    uint32_t len = 0;
-    std::vector<uint8_t> buf(65536, 0);
-    if (!sys_read_file_utf8(reinterpret_cast<const uint8_t*>(path_utf8.data()),
-                            static_cast<uint32_t>(path_utf8.size()),
-                            buf.data(), static_cast<uint32_t>(buf.size()), len)) {
+    std::string text;
+    if (!sys_read_file_all_utf8(path_utf8, text)) {
         return false;
     }
-
-    std::string text(reinterpret_cast<const char*>(buf.data()), len);
     std::istringstream iss(text);
     std::string line;
     WidgetSavedState* cur = nullptr;
@@ -79,9 +74,13 @@ bool StateStore::load(const std::string& path_utf8) {
             const std::string prefix = "widget.";
             if (sec.rfind(prefix, 0) == 0 && sec.size() > prefix.size()) {
                 std::string id = sec.substr(prefix.size());
-                auto& entry = entries_[id];
-                entry.id = id;
-                cur = &entry;
+                if (is_safe_section_id(id)) {
+                    auto& entry = entries_[id];
+                    entry.id = id;
+                    cur = &entry;
+                } else {
+                    cur = nullptr;
+                }
             } else {
                 cur = nullptr;
             }

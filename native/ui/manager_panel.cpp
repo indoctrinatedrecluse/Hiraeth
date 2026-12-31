@@ -252,7 +252,7 @@ bool build_manager_panel_scene(
         summary += "  •  " + std::to_string(model.issue_count) +
                    (model.issue_count == 1 ? " issue" : " issues");
     }
-    summary += "  •  ABI v7";
+    summary += "  •  ABI v8";
     em.text(286.0f, 19.0f, 10.0f, model.issue_count > 0 ? 0.95f : 0.58f,
             model.issue_count > 0 ? 0.72f : 0.72f, model.issue_count > 0 ? 0.40f : 0.86f,
             0.88f, fit_text(summary, 48));

@@ -1,5 +1,5 @@
 // sailfin/app/src/native_abi.sfn
-// Scalar + opaque-handle C ABI wrapper module for wde_native.dll (ABI v7).
+// Scalar + opaque-handle C ABI wrapper module for wde_native.dll (ABI v8).
 //
 // Sailfin 0.12.0 note: importing a raw `extern fn` across modules mangles its
 // link symbol (e.g. `foo__native_abi`). Keeping `extern fn` private to this
@@ -150,6 +150,7 @@ extern fn wde_sys_get_state_path_utf8(buf: *u8, cap: i32, out_len: *i32) -> i32;
 
 extern fn wde_plugins_scan(host: *u8, dir_utf8: *u8, dir_len: i32) -> i32;
 extern fn wde_plugins_count(host: *u8) -> i32;
+extern fn wde_plugins_min_refresh_ms(host: *u8) -> i32;
 extern fn wde_plugin_get_info_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32;
 extern fn wde_plugin_get_id_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32;
 extern fn wde_plugin_get_layout(host: *u8, index: i32, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32, out_flags: *i32) -> i32;
@@ -327,6 +328,7 @@ fn sys_get_state_path_utf8(buf: *u8, cap: i32, out_len: *i32) -> i32 { return wd
 
 fn plugins_scan(host: *u8, dir_utf8: *u8, dir_len: i32) -> i32 { return wde_plugins_scan(host, dir_utf8, dir_len); }
 fn plugins_count(host: *u8) -> i32 { return wde_plugins_count(host); }
+fn plugins_min_refresh_ms(host: *u8) -> i32 { return wde_plugins_min_refresh_ms(host); }
 fn plugin_get_info_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32 {
     return wde_plugin_get_info_utf8(host, index, buf, cap, out_len);
 }
