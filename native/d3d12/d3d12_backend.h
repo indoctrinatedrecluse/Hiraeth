@@ -25,6 +25,7 @@
 namespace wde {
 
 static constexpr uint32_t kFrameCount = 2;
+static constexpr uint32_t kInitialInstancesPerFrame = 256;
 static constexpr uint32_t kMaxInstancesPerFrame = 4096;
 static constexpr uint32_t kMaxUserTextures = 64;
 
@@ -85,6 +86,8 @@ struct SwapChainTarget {
     Microsoft::WRL::ComPtr<ID3D12Resource> inst_upload[kFrameCount];
     uint8_t* cb_mapped[kFrameCount]{};
     GpuInstance* inst_mapped[kFrameCount]{};
+    uint32_t instance_capacity = 0;
+    uint32_t upload_bytes = 0;
 
     float clear_color[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
     std::vector<GpuInstance> pending_instances;
@@ -129,6 +132,10 @@ public:
 
     bool decode_scene(SwapChainTarget* target, const uint8_t* bytes, uint32_t byte_len, std::string& err_out) override;
     int32_t present_target(SwapChainTarget* target, uint32_t sync_interval, std::string& err_out) override;
+    void begin_present_batch() override;
+    int32_t end_present_batch(std::string& err_out) override;
+    uint32_t dcomp_commit_count() const override { return composition_commit_count_; }
+    uint32_t dcomp_coalesced_count() const override { return composition_coalesced_count_; }
 
     bool recover_all_targets(uint32_t adapter_flags, const std::vector<SwapChainTarget*>& targets, std::string& err_out) override;
 
@@ -139,6 +146,10 @@ private:
     void record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_start_row, uint32_t& out_rows);
     bool create_target_rtvs(SwapChainTarget* target, std::string& err_out);
     void release_target_rtvs(SwapChainTarget* target);
+    bool create_instance_upload_buffers(SwapChainTarget* target, uint32_t capacity, std::string& err_out);
+    bool ensure_instance_capacity(SwapChainTarget* target, uint32_t needed, std::string& err_out);
+    uint32_t upload_bytes_for_capacity(uint32_t capacity) const;
+    bool commit_composition_locked(bool force, const char* op, std::string& err_out);
     void wait_for_fence(uint64_t value);
     void log_msg(uint32_t level, const std::string& msg) const;
     uint32_t alloc_texture_slot();
@@ -175,6 +186,12 @@ private:
 
     std::unordered_map<uint32_t, TextureEntry> textures_;
     std::vector<bool> slot_used_;
+
+    uint32_t composition_batch_depth_ = 0;
+    uint32_t composition_pending_presents_ = 0;
+    uint32_t composition_commit_count_ = 0;
+    uint32_t composition_coalesced_count_ = 0;
+    bool composition_dirty_ = false;
 
     GlyphAtlas atlas_;
 };

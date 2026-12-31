@@ -16,6 +16,11 @@ import {
     host_create,
     host_query_caps,
     host_pump_messages,
+    host_wait_for_work,
+    host_get_wait_stats,
+    host_begin_present_batch,
+    host_end_present_batch,
+    host_get_render_stats,
     host_get_adapter_name_utf8,
     host_get_debug_error_count,
     host_pop_log_utf8,
@@ -46,7 +51,6 @@ import {
     sys_open_shell_utf8,
     sys_acquire_single_instance,
     sys_monotonic_ms,
-    sys_sleep_ms,
     sys_get_arg_count,
     sys_get_arg_utf8,
     sys_get_exe_dir_utf8,
@@ -369,6 +373,10 @@ fn main() -> i32 ![io] {
     let st_pres: *u8 = alloc_bytes(4); let st_draw: *u8 = alloc_bytes(4); let st_gly: *u8 = alloc_bytes(4); let st_upl: *u8 = alloc_bytes(4);
     let ev_k: *u8 = alloc_bytes(4); let ev_w: *u8 = alloc_bytes(8);
     let ev_a: *u8 = alloc_bytes(4); let ev_b: *u8 = alloc_bytes(4); let ev_c: *u8 = alloc_bytes(4); let ev_d: *u8 = alloc_bytes(4);
+    let hs_pres: *u8 = alloc_bytes(4); let hs_commits: *u8 = alloc_bytes(4); let hs_coal: *u8 = alloc_bytes(4);
+    let hs_targets: *u8 = alloc_bytes(4); let hs_upload: *u8 = alloc_bytes(4);
+    let ws_waits: *u8 = alloc_bytes(8); let ws_wakes: *u8 = alloc_bytes(8);
+    let ws_timeouts: *u8 = alloc_bytes(8); let ws_waited: *u8 = alloc_bytes(8);
 
     // 24-sample CPU history ring buffer (u8 bytes 0..100).
     let sample_cap: i32 = 24;
@@ -396,6 +404,7 @@ fn main() -> i32 ![io] {
     let mut disp_bat: f64 = target_bat;
     let mut anim_active: boolean = false;
 
+    let _ = host_begin_present_batch(host);
     let _ = render_clock_widget(scene, ren_clock,
         sailfin_intrinsic_pointer_read_i32(yr_p), sailfin_intrinsic_pointer_read_i32(mo_p), sailfin_intrinsic_pointer_read_i32(dy_p),
         sailfin_intrinsic_pointer_read_i32(hr_p), sailfin_intrinsic_pointer_read_i32(mn_p), sailfin_intrinsic_pointer_read_i32(sc_p),
@@ -428,6 +437,7 @@ fn main() -> i32 ![io] {
     let _ = renderer_present(ren_status, 0);
 
     let rendered_plugins: i32 = registry_tick_and_render(host);
+    let _ = host_end_present_batch(host);
     print("Plugins rendered: " + int_to_string(rendered_plugins as i64));
 
     let mut exit_code: i32 = 0;
@@ -435,11 +445,29 @@ fn main() -> i32 ![io] {
     if self_test {
         let _ = host_pump_messages(host);
 
-        if reg_total < 10 || rendered_plugins < 4 {
-            print.err("  [FAIL] Expected >=10 widgets (6 built-in + 4 plugins), got " + int_to_string(reg_total as i64));
+        let stats_rc: i32 = host_get_render_stats(host, hs_pres as *i32, hs_commits as *i32, hs_coal as *i32, hs_targets as *i32, hs_upload as *i32);
+        let rstat_presents: i32 = sailfin_intrinsic_pointer_read_i32(hs_pres);
+        let rstat_commits: i32 = sailfin_intrinsic_pointer_read_i32(hs_commits);
+        let rstat_coalesced: i32 = sailfin_intrinsic_pointer_read_i32(hs_coal);
+        let rstat_targets: i32 = sailfin_intrinsic_pointer_read_i32(hs_targets);
+        let rstat_upload: i32 = sailfin_intrinsic_pointer_read_i32(hs_upload);
+        let rstat_old_upload: i32 = rstat_targets * 655872;
+        print("  Render stats: targets=" + int_to_string(rstat_targets as i64) + " presents=" + int_to_string(rstat_presents as i64) + " dcomp_commits=" + int_to_string(rstat_commits as i64) + " coalesced=" + int_to_string(rstat_coalesced as i64) + " upload_bytes=" + int_to_string(rstat_upload as i64) + " old_upload_bytes=" + int_to_string(rstat_old_upload as i64));
+        if stats_rc != 0 || rstat_targets < 10 || rstat_upload <= 0 || rstat_upload >= rstat_old_upload {
+            print.err("  [FAIL] Right-sized upload buffers not in expected initial bucket");
+            exit_code = 21;
+        } else if rstat_coalesced <= 0 {
+            print.err("  [FAIL] DComp present batching did not coalesce startup presents");
+            exit_code = 22;
+        } else {
+            print.info("  [OK] DComp commit coalescing + right-sized upload buffers verified");
+        }
+
+        if reg_total < 11 || rendered_plugins < 5 {
+            print.err("  [FAIL] Expected >=11 widgets (6 built-in + 5 plugins), got " + int_to_string(reg_total as i64));
             exit_code = 11;
         } else {
-            print.info("  [OK] All 6 built-ins (incl. Sparkline, Pomodoro, Dock) + 4 plugins active");
+            print.info("  [OK] All 6 built-ins (incl. Sparkline, Pomodoro, Dock) + 5 plugins active");
         }
 
         // Verify eased one-shot animation helper converges and settles strictly to target.
@@ -483,7 +511,7 @@ fn main() -> i32 ![io] {
         print("  Battery: " + int_to_string(sailfin_intrinsic_pointer_read_i32(bat_p) as i64) + "% (has=" + int_to_string(sailfin_intrinsic_pointer_read_i32(hbt_p) as i64) + ")");
         print("  Net:     DN=" + int_to_string(sailfin_intrinsic_pointer_read_i32(ndn_p) as i64) + " KB/s UP=" + int_to_string(sailfin_intrinsic_pointer_read_i32(nup_p) as i64) + " KB/s");
 
-        // Verify capability enforcement across all 4 plugins.
+        // Verify capability enforcement across all 5 plugins.
         let mut total_denied: i32 = 0;
         let mut pi: i32 = 0;
         let info_buf: *u8 = alloc_bytes(512);
@@ -542,6 +570,13 @@ fn main() -> i32 ![io] {
 
         let log_n: i32 = drain_logs(host);
         print.info("  [OK] LogRing drained (" + int_to_string(log_n as i64) + " entries)");
+        let _ = host_get_render_stats(host, hs_pres as *i32, hs_commits as *i32, hs_coal as *i32, hs_targets as *i32, hs_upload as *i32);
+        let final_p: i32 = sailfin_intrinsic_pointer_read_i32(hs_pres);
+        let final_c: i32 = sailfin_intrinsic_pointer_read_i32(hs_commits);
+        let final_k: i32 = sailfin_intrinsic_pointer_read_i32(hs_coal);
+        let final_t: i32 = sailfin_intrinsic_pointer_read_i32(hs_targets);
+        let final_u: i32 = sailfin_intrinsic_pointer_read_i32(hs_upload);
+        print("  Final render stats: targets=" + int_to_string(final_t as i64) + " presents=" + int_to_string(final_p as i64) + " dcomp_commits=" + int_to_string(final_c as i64) + " coalesced=" + int_to_string(final_k as i64) + " upload_bytes=" + int_to_string(final_u as i64));
         if exit_code == 0 {
             print("=== FULL SUITE SELF-TEST PASSED (ABI v7) ===");
         }
@@ -554,6 +589,7 @@ fn main() -> i32 ![io] {
         loop {
             if !running { break; }
             let _ = host_pump_messages(host);
+            let _ = host_begin_present_batch(host);
 
             loop {
                 if host_poll_event(host, ev_k as *i32, ev_w as *i64, ev_a as *i32, ev_b as *i32, ev_c as *i32, ev_d as *i32) != 0 { break; }
@@ -708,10 +744,30 @@ fn main() -> i32 ![io] {
                 let _ = registry_tick_and_render(host);
             }
 
-            sys_sleep_ms(30);
+            let _ = host_end_present_batch(host);
+            if !running { break; }
+            let wake_now_ms: i64 = sys_monotonic_ms();
+            let due_tick_ms: i64 = last_tick_ms + 250;
+            let mut wake_delay: i64 = 0;
+            if due_tick_ms > wake_now_ms {
+                wake_delay = due_tick_ms - wake_now_ms;
+            }
+            if wake_delay > 250 { wake_delay = 250; }
+            if anim_active {
+                if wake_delay > 30 { wake_delay = 30; }
+            }
+            if wake_delay > 0 {
+                let _ = host_wait_for_work(host, wake_delay as i32);
+            }
         }
 
         let _ = state_save(host, state_path as *u8, state_path.length as i32);
+        let _ = host_get_wait_stats(host, ws_waits as *i64, ws_wakes as *i64, ws_timeouts as *i64, ws_waited as *i64);
+        let fw_calls: i64 = sailfin_intrinsic_pointer_read_i64(ws_waits);
+        let fw_wakes: i64 = sailfin_intrinsic_pointer_read_i64(ws_wakes);
+        let fw_timeouts: i64 = sailfin_intrinsic_pointer_read_i64(ws_timeouts);
+        let fw_waited: i64 = sailfin_intrinsic_pointer_read_i64(ws_waited);
+        print("Final wait stats: waits=" + int_to_string(fw_calls) + " wakes=" + int_to_string(fw_wakes) + " timeouts=" + int_to_string(fw_timeouts) + " waited_ms=" + int_to_string(fw_waited));
     }
 
     tray_shutdown(host);

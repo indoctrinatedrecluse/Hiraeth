@@ -1,3 +1,12 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+
 #include "renderer_api.h"
 #include "behavior_script.h"
 #include "manifest_contract.h"
@@ -17,6 +26,36 @@
 namespace {
 
 int g_failures = 0;
+
+uint64_t thread_cpu_cycles() {
+    uint64_t cycles = 0;
+    if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) return 0;
+    return cycles;
+}
+
+double calibrate_thread_cycles_per_second() {
+    LARGE_INTEGER freq{}, q0{}, q1{};
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0.0;
+    uint64_t c0 = 0, c1 = 0;
+    QueryPerformanceCounter(&q0);
+    QueryThreadCycleTime(GetCurrentThread(), &c0);
+    volatile uint64_t spin = 0x9E3779B97F4A7C15ull;
+    for (;;) {
+        QueryPerformanceCounter(&q1);
+        const double elapsed = static_cast<double>(q1.QuadPart - q0.QuadPart) /
+                               static_cast<double>(freq.QuadPart);
+        if (elapsed >= 0.05) break;
+        for (int i = 0; i < 256; ++i) {
+            spin = (spin * 6364136223846793005ull) + 1442695040888963407ull;
+        }
+    }
+    QueryThreadCycleTime(GetCurrentThread(), &c1);
+    QueryPerformanceCounter(&q1);
+    const double seconds = static_cast<double>(q1.QuadPart - q0.QuadPart) /
+                           static_cast<double>(freq.QuadPart);
+    (void)spin;
+    return seconds > 0.0 ? static_cast<double>(c1 - c0) / seconds : 0.0;
+}
 
 void check(bool cond, const char* msg) {
     if (cond) {
@@ -45,6 +84,13 @@ int main() {
     check(wde_host_create(WDE_ADAPTER_LOW_POWER, nullptr) == WDE_ERR_INVALID_ARG, "wde_host_create(null) -> INVALID_ARG");
     check(wde_host_query_caps(nullptr) == 0u, "wde_host_query_caps(null) == 0");
     check(wde_window_create(nullptr, 0, 0, 100, 100, 0, nullptr, 0, nullptr) == WDE_ERR_INVALID_ARG, "wde_window_create(null) -> INVALID_ARG");
+    check(wde_host_begin_present_batch(nullptr) == WDE_ERR_WRONG_THREAD, "wde_host_begin_present_batch(null) -> WRONG_THREAD");
+    check(wde_host_end_present_batch(nullptr) == WDE_ERR_WRONG_THREAD, "wde_host_end_present_batch(null) -> WRONG_THREAD");
+    {
+        uint32_t s0=0, s1=0, s2=0, s3=0, s4=0;
+        check(wde_host_get_render_stats(nullptr, &s0, &s1, &s2, &s3, &s4) == WDE_ERR_INVALID_ARG,
+              "wde_host_get_render_stats(null) -> INVALID_ARG");
+    }
     wde_host_destroy(nullptr);
     wde_window_destroy(nullptr);
     wde_renderer_destroy(nullptr);
@@ -54,6 +100,14 @@ int main() {
     // 2. Host create + caps + log ring
     WidgetHost* host = nullptr;
     check(wde_host_create(WDE_ADAPTER_LOW_POWER, &host) == WDE_OK && host != nullptr, "wde_host_create(LOW_POWER)");
+    check(wde_host_end_present_batch(host) == WDE_ERR_INVALID_ARG,
+          "end_present_batch without begin -> INVALID_ARG");
+    {
+        uint32_t t0=0, u0=0;
+        check(wde_host_get_render_stats(host, nullptr, nullptr, nullptr, &t0, &u0) == WDE_OK &&
+              t0 == 0 && u0 == 0,
+              "render stats on empty host report zero targets/uploads");
+    }
 
     const uint32_t caps = wde_host_query_caps(host);
     check((caps & WDE_CAP_D3D12) && (caps & WDE_CAP_DCOMP) && (caps & WDE_CAP_DWRITE_ATLAS) &&
@@ -86,12 +140,111 @@ int main() {
 
     WidgetRenderer* ren = nullptr;
     check(wde_renderer_attach(host, win, &ren) == WDE_OK && ren != nullptr, "wde_renderer_attach");
+    {
+        uint32_t p0=0, c0=0, k0=0, t0=0, u0=0;
+        check(wde_host_get_render_stats(host, &p0, &c0, &k0, &t0, &u0) == WDE_OK &&
+              t0 == 1 && c0 >= 1 && u0 == 41472,
+              "initial per-target upload buffers right-sized to 256 instances (41472 B)");
+        std::printf("  [MEASURE] initial per-target upload bytes=%u (old baseline=655872, saved=%.1f%%)\n",
+                    u0, 100.0 * (1.0 - static_cast<double>(u0) / 655872.0));
+    }
 
     // No-op resize guard
     int32_t x=0, y=0, pw=0, ph=0;
     wde_window_get_bounds(win, &x, &y, &pw, &ph);
     const double dpi_s = static_cast<double>(wde_window_get_dpi_percent(win)) / 100.0;
     check(wde_renderer_resize(ren, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), dpi_s) == WDE_OK, "no-op resize fast path");
+
+    // 4b. Event-driven host wait: timeout, queued-event wake, real Win32 message wake, stats.
+    {
+        auto drain_host_events = [&]() {
+            wde_host_pump_messages(host);
+            for (;;) {
+                uint32_t ek = 0;
+                uint64_t eid = 0;
+                int32_t ea = 0, eb = 0, ec = 0, ed = 0;
+                if (wde_host_poll_event(host, &ek, &eid, &ea, &eb, &ec, &ed) != WDE_OK) break;
+            }
+        };
+        drain_host_events();
+        check(wde_host_wait_for_work(nullptr, 1) == WDE_ERR_WRONG_THREAD,
+              "wde_host_wait_for_work(null) -> WRONG_THREAD");
+        check(wde_host_wait_for_work(host, -1) == WDE_ERR_INVALID_ARG,
+              "wde_host_wait_for_work(negative) -> INVALID_ARG");
+        int32_t wrong_wait = 0;
+        std::thread([&]() { wrong_wait = wde_host_wait_for_work(host, 1); }).join();
+        check(wrong_wait == WDE_ERR_WRONG_THREAD, "cross-thread wde_host_wait_for_work -> WRONG_THREAD");
+        {
+            uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0;
+            check(wde_host_get_wait_stats(nullptr, &x0, &x1, &x2, &x3) == WDE_ERR_INVALID_ARG,
+                  "wde_host_get_wait_stats(null) -> INVALID_ARG");
+        }
+
+        uint64_t w0 = 0, k0 = 0, t0 = 0, ms0 = 0;
+        check(wde_host_get_wait_stats(host, &w0, &k0, &t0, &ms0) == WDE_OK &&
+              w0 == 0 && k0 == 0 && t0 == 0 && ms0 == 0,
+              "fresh host wait stats start at zero");
+
+        const auto to_start = std::chrono::steady_clock::now();
+        int32_t wait_rc = wde_host_wait_for_work(host, 60);
+        const int64_t to_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - to_start).count();
+        uint64_t w1 = 0, k1 = 0, t1 = 0, ms1 = 0;
+        wde_host_get_wait_stats(host, &w1, &k1, &t1, &ms1);
+        check(wait_rc == WDE_STATUS_TIMEOUT && to_elapsed >= 40 && to_elapsed < 500,
+              "wde_host_wait_for_work(timeout) sleeps until deadline");
+        check(w1 == w0 + 1 && k1 == k0 && t1 == t0 + 1 && ms1 >= ms0 + 40,
+              "wait timeout increments waits/timeouts/waited_ms without wake");
+        std::printf("  [MEASURE] wait timeout: requested=60ms elapsed=%lldms waited_ms=%llu\n",
+                    static_cast<long long>(to_elapsed), static_cast<unsigned long long>(ms1 - ms0));
+
+        check(wde_host_request_quit(host) == WDE_OK, "request_quit queues host event");
+        const auto q_start = std::chrono::steady_clock::now();
+        wait_rc = wde_host_wait_for_work(host, 250);
+        const int64_t q_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - q_start).count();
+        uint64_t w2 = 0, k2 = 0, t2 = 0, ms2 = 0;
+        wde_host_get_wait_stats(host, &w2, &k2, &t2, &ms2);
+        check(wait_rc == WDE_OK && q_elapsed < 50 && w2 == w1 + 1 && k2 == k1 + 1 && t2 == t1,
+              "queued host event wakes wait immediately without timeout");
+        uint32_t ek = 0;
+        uint64_t eid = 0;
+        int32_t ea = 0, eb = 0, ec = 0, ed = 0;
+        check(wde_host_pump_messages(host) == WDE_OK &&
+              wde_host_poll_event(host, &ek, &eid, &ea, &eb, &ec, &ed) == WDE_OK && ek == WDE_EVENT_CLOSE,
+              "queued CLOSE event polled after immediate wake");
+
+        HWND hwnd = FindWindowW(L"HiraethWidgetWindowClass", L"HardeningTest");
+        check(hwnd != nullptr, "FindWindowW locates widget HWND for wait wake test");
+        if (hwnd != nullptr) {
+            std::thread poster([hwnd]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            });
+            const auto m_start = std::chrono::steady_clock::now();
+            wait_rc = wde_host_wait_for_work(host, 1000);
+            const int64_t m_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - m_start).count();
+            poster.join();
+            uint64_t w3 = 0, k3 = 0, t3 = 0, ms3 = 0;
+            wde_host_get_wait_stats(host, &w3, &k3, &t3, &ms3);
+            check(wait_rc == WDE_OK && m_elapsed >= 20 && m_elapsed < 700 &&
+                  w3 == w2 + 1 && k3 == k2 + 1 && t3 == t2,
+                  "real Win32 message wakes wait before timeout");
+            std::printf("  [MEASURE] event wait wake: posted at ~60ms, wait returned=%lldms\n",
+                        static_cast<long long>(m_elapsed));
+            check(wde_host_pump_messages(host) == WDE_OK, "pump dispatches woken Win32 message");
+            bool saw_close = false;
+            for (;;) {
+                uint32_t mk = 0;
+                uint64_t mid = 0;
+                int32_t ma = 0, mb = 0, mc = 0, md = 0;
+                if (wde_host_poll_event(host, &mk, &mid, &ma, &mb, &mc, &md) != WDE_OK) break;
+                if (mk == WDE_EVENT_CLOSE) saw_close = true;
+            }
+            check(saw_close, "woken WM_CLOSE becomes WDE_EVENT_CLOSE");
+        }
+    }
 
     // 5. Fuzz/corrupt scene stream resilience
     const uint8_t bad_magic[12] = { 'B', 'A', 'D', '!', 2,0,0,0, 0,0,0,0 };
@@ -162,6 +315,91 @@ int main() {
 
     check(wde_renderer_destroy_texture(host, 42) == WDE_OK, "wde_renderer_destroy_texture(42)");
     check(wde_renderer_destroy_texture(host, 42) == WDE_ERR_INVALID_ARG, "double destroy texture returns INVALID_ARG");
+
+    // 6d. Safe D3D12 optimizations: present-batch DComp coalescing & upload buffer growth.
+    {
+        WidgetWindow* win2 = nullptr;
+        WidgetRenderer* ren2 = nullptr;
+        const char* title2 = "HardeningTest2";
+        check(wde_window_create(host, 380, 30, 220, 120, WDE_WIN_TRANSPARENT | WDE_WIN_CLICK_THROUGH,
+                                reinterpret_cast<const uint8_t*>(title2), static_cast<uint32_t>(std::strlen(title2)), &win2) == WDE_OK,
+              "secondary window created for batch test");
+        check(wde_renderer_attach(host, win2, &ren2) == WDE_OK && ren2 != nullptr, "secondary renderer attached");
+
+        auto submit_simple = [&](WidgetRenderer* r, float shade) {
+            wde_scene_reset(scene);
+            wde_scene_clear(scene, 0, 0, 0, 0);
+            wde_scene_round_rect(scene, 8, 8, 120, 60, 10, shade, 0.4, 0.6, 1.0, 1.0, 0.2, 0.8, 0.9, 1.0);
+            return wde_scene_submit(scene, r) == WDE_OK;
+        };
+
+        uint32_t p0=0, c0=0, k0=0, t0=0, u0=0;
+        check(wde_host_get_render_stats(host, &p0, &c0, &k0, &t0, &u0) == WDE_OK && t0 == 2,
+              "render stats report two active targets");
+
+        check(submit_simple(ren, 0.2f) && wde_renderer_present(ren, 0) == WDE_OK,
+              "immediate present outside batch");
+        uint32_t p1=0, c1=0, k1=0;
+        wde_host_get_render_stats(host, &p1, &c1, &k1, nullptr, nullptr);
+        check(p1 == p0 + 1 && c1 == c0 + 1 && k1 == k0,
+              "present outside batch commits immediately (1 commit, 0 coalesced)");
+
+        check(submit_simple(ren, 0.3f) && submit_simple(ren2, 0.4f), "batch scenes submitted");
+        check(wde_host_begin_present_batch(host) == WDE_OK, "begin outer present batch");
+        check(wde_renderer_present(ren, 0) == WDE_OK && wde_renderer_present(ren2, 0) == WDE_OK,
+              "two presents queued inside outer batch");
+        uint32_t pi=0, ci=0, ki=0;
+        wde_host_get_render_stats(host, &pi, &ci, &ki, nullptr, nullptr);
+        check(pi == p1 + 2 && ci == c1 && ki == k1,
+              "present batch defers IDCompositionDevice::Commit until batch end");
+        check(wde_host_begin_present_batch(host) == WDE_OK, "begin nested present batch");
+        check(submit_simple(ren, 0.5f) && wde_renderer_present(ren, 0) == WDE_OK,
+              "third present queued inside nested batch");
+        check(wde_host_end_present_batch(host) == WDE_OK, "end nested present batch does not commit");
+        wde_host_get_render_stats(host, &pi, &ci, &ki, nullptr, nullptr);
+        check(pi == p1 + 3 && ci == c1 && ki == k1,
+              "nested end keeps outer batch open with no commit");
+        check(wde_host_end_present_batch(host) == WDE_OK, "end outer present batch commits once");
+        uint32_t p2=0, c2=0, k2=0;
+        wde_host_get_render_stats(host, &p2, &c2, &k2, nullptr, nullptr);
+        check(p2 == p1 + 3 && c2 == c1 + 1 && k2 == k1 + 2,
+              "outer batch end performs one Commit for three presents (2 coalesced)");
+        std::printf("  [MEASURE] batch of 3 presents -> dcomp commits +%u, coalesced +%u\n", c2 - c1, k2 - k1);
+        check(wde_host_end_present_batch(host) == WDE_ERR_INVALID_ARG,
+              "unmatched end_present_batch rejected");
+
+        check(wde_host_begin_present_batch(host) == WDE_OK &&
+              wde_renderer_present(ren, 0) == WDE_OK &&
+              wde_renderer_present(ren2, 0) == WDE_OK &&
+              wde_host_end_present_batch(host) == WDE_OK,
+              "idle presents inside batch succeed without redraw");
+        uint32_t p3=0, c3=0, k3=0;
+        wde_host_get_render_stats(host, &p3, &c3, &k3, nullptr, nullptr);
+        check(p3 == p2 && c3 == c2 && k3 == k2, "idle batch performs zero commits");
+
+        wde_renderer_destroy(ren2);
+        wde_window_destroy(win2);
+    }
+
+    // Upload buffer grows geometrically only when a scene demands it.
+    {
+        wde_scene_reset(scene);
+        wde_scene_clear(scene, 0, 0, 0, 0);
+        for (int i = 0; i < 300; ++i) {
+            const float rx = static_cast<float>(i % 20) * 8.0f;
+            const float ry = static_cast<float>(i / 20) * 4.0f;
+            wde_scene_round_rect(scene, rx, ry, 6, 3, 1, 0.3, 0.7, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        check(wde_scene_submit(scene, ren) == WDE_OK && wde_renderer_present(ren, 0) == WDE_OK,
+              "300-instance scene presents after upload buffer growth");
+        uint32_t trunc3=0, batches3=0, tex3=0, rows3=0;
+        wde_renderer_get_ext_stats(ren, &trunc3, &batches3, &tex3, &rows3);
+        uint32_t t3=0, u3=0;
+        wde_host_get_render_stats(host, nullptr, nullptr, nullptr, &t3, &u3);
+        check(trunc3 == 0 && t3 == 1 && u3 == 82432,
+              "upload buffer grows to 512-instance bucket only when needed");
+        std::printf("  [MEASURE] 300-instance target upload bytes=%u (old baseline=655872, capacity=512 bucket)\n", u3);
+    }
 
     // 7. Shared widget.toml contract validator
     {
@@ -690,6 +928,88 @@ fn on_click(zone, x, y) {
     check(wde_sys_is_dark_mode() == 0 || wde_sys_is_dark_mode() == 1, "wde_sys_is_dark_mode boolean");
     check(wde_sys_get_autostart() == 0 || wde_sys_get_autostart() == 1, "wde_sys_get_autostart boolean");
 
+    // 8c. Idle scheduling measurement: event-driven wait vs legacy fixed 30ms polling.
+    {
+        const int32_t orig_mode = wde_window_get_mode(win);
+        wde_window_set_mode(win, orig_mode | WDE_WIN_HIDDEN);
+        {
+            wde_host_pump_messages(host);
+            for (;;) {
+                uint32_t ek = 0;
+                uint64_t eid = 0;
+                int32_t ea = 0, eb = 0, ec = 0, ed = 0;
+                if (wde_host_poll_event(host, &ek, &eid, &ea, &eb, &ec, &ed) != WDE_OK) break;
+            }
+        }
+        constexpr uint64_t kMeasureMs = 1500;
+        const double cycles_per_sec = calibrate_thread_cycles_per_second();
+
+        uint64_t waits0 = 0, wakes0 = 0, timeouts0 = 0, waited0 = 0;
+        wde_host_get_wait_stats(host, &waits0, &wakes0, &timeouts0, &waited0);
+        const uint64_t new_cpu0 = thread_cpu_cycles();
+        const uint64_t new_t0 = GetTickCount64();
+        uint64_t last_tick = new_t0;
+        uint32_t new_loops = 0;
+        while (GetTickCount64() - new_t0 < kMeasureMs) {
+            wde_host_pump_messages(host);
+            const uint64_t now = GetTickCount64();
+            if (now - last_tick >= 250) last_tick = now;
+            int64_t delay = static_cast<int64_t>(last_tick + 250) - static_cast<int64_t>(now);
+            if (delay < 0) delay = 0;
+            if (delay > 250) delay = 250;
+            wde_host_wait_for_work(host, static_cast<int32_t>(delay));
+            ++new_loops;
+        }
+        const uint64_t new_cpu1 = thread_cpu_cycles();
+        const uint64_t new_elapsed = GetTickCount64() - new_t0;
+        uint64_t waits1 = 0, wakes1 = 0, timeouts1 = 0, waited1 = 0;
+        wde_host_get_wait_stats(host, &waits1, &wakes1, &timeouts1, &waited1);
+        const uint64_t new_waits = waits1 - waits0;
+        const uint64_t new_timeouts = timeouts1 - timeouts0;
+        const uint64_t new_wakes = wakes1 - wakes0;
+        const uint64_t new_waited = waited1 - waited0;
+        const double new_wake_rate = new_elapsed > 0
+            ? 1000.0 * static_cast<double>(new_waits) / static_cast<double>(new_elapsed) : 0.0;
+
+        const uint64_t old_cpu0 = thread_cpu_cycles();
+        const uint64_t old_t0 = GetTickCount64();
+        last_tick = old_t0;
+        uint32_t old_loops = 0;
+        while (GetTickCount64() - old_t0 < kMeasureMs) {
+            wde_host_pump_messages(host);
+            const uint64_t now = GetTickCount64();
+            if (now - last_tick >= 250) last_tick = now;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            ++old_loops;
+        }
+        const uint64_t old_cpu1 = thread_cpu_cycles();
+        const uint64_t old_elapsed = GetTickCount64() - old_t0;
+        const double old_wake_rate = old_elapsed > 0
+            ? 1000.0 * static_cast<double>(old_loops) / static_cast<double>(old_elapsed) : 0.0;
+
+        const double new_cpu_ms = cycles_per_sec > 0.0
+            ? 1000.0 * static_cast<double>(new_cpu1 - new_cpu0) / cycles_per_sec : 0.0;
+        const double old_cpu_ms = cycles_per_sec > 0.0
+            ? 1000.0 * static_cast<double>(old_cpu1 - old_cpu0) / cycles_per_sec : 0.0;
+        const double new_cpu_pct = new_elapsed > 0
+            ? 100.0 * new_cpu_ms / static_cast<double>(new_elapsed) : 0.0;
+        const double old_cpu_pct = old_elapsed > 0
+            ? 100.0 * old_cpu_ms / static_cast<double>(old_elapsed) : 0.0;
+
+        check(new_waits >= 4 && new_waits <= 10 && new_timeouts >= 4 && new_timeouts <= 10 &&
+              new_wakes <= 2 && new_wake_rate < 8.0,
+              "idle event-driven host wakes only on ~250ms ticks (<=8/s)");
+        check(old_loops >= 20 && old_wake_rate > 20.0,
+              "legacy fixed-30ms loop wake rate measured for comparison");
+        std::printf("  [MEASURE] idle %llums: event-wait loops=%u (~%.1f/s) waits=%llu timeouts=%llu wakes=%llu waited_ms=%llu thread_cpu=%.3fms (%.4f%%); fixed-30ms loops=%u (~%.1f/s) thread_cpu=%.3fms (%.4f%%)\n",
+                    static_cast<unsigned long long>(new_elapsed), new_loops, new_wake_rate,
+                    static_cast<unsigned long long>(new_waits), static_cast<unsigned long long>(new_timeouts),
+                    static_cast<unsigned long long>(new_wakes), static_cast<unsigned long long>(new_waited),
+                    new_cpu_ms, new_cpu_pct, old_loops, old_wake_rate, old_cpu_ms, old_cpu_pct);
+
+        wde_window_set_mode(win, orig_mode);
+    }
+
     // 9. Exe dir provider
     uint8_t exe_buf[512]{};
     uint32_t exe_len = 0;
@@ -699,6 +1019,15 @@ fn on_click(zone, x, y) {
     // 9. D3D12 debug layer validation check
     const int32_t dbg_errs = wde_host_get_debug_error_count(host);
     check(dbg_errs == 0, "D3D12 debug layer error count == 0");
+    {
+        uint32_t fp=0, fc=0, fk=0, ft=0, fu=0;
+        wde_host_get_render_stats(host, &fp, &fc, &fk, &ft, &fu);
+        const uint32_t old_bytes = ft * 655872u;
+        check(ft >= 1 && fu > 0 && fu < old_bytes, "host upload buffers remain well below old baseline");
+        std::printf("  [MEASURE] final host render stats: targets=%u presents=%u dcomp_commits=%u coalesced=%u upload_bytes=%u old_upload_bytes=%u saved=%.1f%%\n",
+                    ft, fp, fc, fk, fu, old_bytes,
+                    old_bytes > 0 ? 100.0 * (1.0 - static_cast<double>(fu) / static_cast<double>(old_bytes)) : 0.0);
+    }
 
     // 10. Deliberately out-of-order teardown: destroy window BEFORE renderer!
     wde_scene_destroy(scene);

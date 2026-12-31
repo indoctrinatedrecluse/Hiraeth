@@ -33,6 +33,7 @@ enum {
     WDE_STATUS_OCCLUDED   =  1,
     WDE_STATUS_NO_EVENT   =  2,
     WDE_STATUS_NO_LOG     =  3,
+    WDE_STATUS_TIMEOUT    =  4,
     WDE_ERR_INVALID_ARG   = -1,
     WDE_ERR_WRONG_THREAD  = -2,
     WDE_ERR_WIN32         = -3,
@@ -156,6 +157,29 @@ WDE_API uint32_t WDE_CALL wde_abi_version(void);
 WDE_API int32_t  WDE_CALL wde_host_create(uint32_t adapter_flags, WidgetHost** out_host);
 WDE_API uint32_t WDE_CALL wde_host_query_caps(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_host_pump_messages(WidgetHost* host);
+/* Optional event-driven scheduling: blocks on the Win32 input queue until a real
+ * window/tray/hotkey message arrives, a queued host event is already ready, or
+ * timeout_ms elapses. Does not dispatch messages; call wde_host_pump_messages() next. */
+WDE_API int32_t  WDE_CALL wde_host_wait_for_work(WidgetHost* host, int32_t timeout_ms);
+/* Cumulative host wait diagnostics: calls, early/ready wakes, timeouts, waited ms. */
+WDE_API int32_t  WDE_CALL wde_host_get_wait_stats(
+    WidgetHost* host,
+    uint64_t* out_waits,
+    uint64_t* out_wakes,
+    uint64_t* out_timeouts,
+    uint64_t* out_waited_ms);
+/* Optional composition batching: all presents between begin/end share one
+ * IDCompositionDevice::Commit. Outside a batch each present commits immediately. */
+WDE_API int32_t  WDE_CALL wde_host_begin_present_batch(WidgetHost* host);
+WDE_API int32_t  WDE_CALL wde_host_end_present_batch(WidgetHost* host);
+/* Host-wide render resource/composition diagnostics. */
+WDE_API int32_t  WDE_CALL wde_host_get_render_stats(
+    WidgetHost* host,
+    uint32_t* out_presents,
+    uint32_t* out_dcomp_commits,
+    uint32_t* out_dcomp_coalesced,
+    uint32_t* out_targets,
+    uint32_t* out_upload_bytes);
 WDE_API int32_t  WDE_CALL wde_host_get_adapter_name_utf8(WidgetHost* host, uint8_t* buf, uint32_t cap, uint32_t* out_len);
 WDE_API int32_t  WDE_CALL wde_host_is_warp(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_host_get_debug_error_count(WidgetHost* host);

@@ -87,6 +87,10 @@ struct WidgetHost {
     bool snap_enabled = true;
     std::vector<wde::SwapChainTarget*> targets;
     bool device_lost_notified = false;
+    uint64_t wait_calls = 0;
+    uint64_t wait_wakes = 0;
+    uint64_t wait_timeouts = 0;
+    uint64_t wait_waited_ms = 0;
 };
 
 struct WidgetWindow {
@@ -279,6 +283,105 @@ WDE_API int32_t WDE_CALL wde_host_pump_messages(WidgetHost* host) {
     for (auto* w : host->windows) {
         if (w != nullptr) wde::update_click_through_state(&w->win);
     }
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_host_wait_for_work(WidgetHost* host, int32_t timeout_ms) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (timeout_ms < 0) {
+        set_error(host, "wde_host_wait_for_work: timeout_ms is negative");
+        return WDE_ERR_INVALID_ARG;
+    }
+    ++host->wait_calls;
+    if (!host->events.empty()) {
+        ++host->wait_wakes;
+        return WDE_OK;
+    }
+    const uint64_t start_ms = wde::sys_monotonic_ms();
+    const uint64_t deadline_ms = start_ms + static_cast<uint64_t>(timeout_ms);
+    uint64_t now_ms = start_ms;
+    for (;;) {
+        const uint64_t remaining_ms = (deadline_ms > now_ms) ? (deadline_ms - now_ms) : 0u;
+        const DWORD wait_ms = static_cast<DWORD>(std::min<uint64_t>(remaining_ms, 0x7FFFFFFFull));
+        const DWORD rc = MsgWaitForMultipleObjectsEx(
+            0u, nullptr, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (rc == WAIT_FAILED) {
+            host->wait_waited_ms += wde::sys_monotonic_ms() - start_ms;
+            set_error(host, "wde_host_wait_for_work: MsgWaitForMultipleObjectsEx failed");
+            return WDE_ERR_WIN32;
+        }
+        now_ms = wde::sys_monotonic_ms();
+        if (rc == WAIT_TIMEOUT) {
+            host->wait_waited_ms += now_ms - start_ms;
+            ++host->wait_timeouts;
+            return WDE_STATUS_TIMEOUT;
+        }
+        // Dispatch Win32 input here so harmless messages never wake the scheduler loop;
+        // only a queued host event or the deadline ends the wait.
+        wde_host_pump_messages(host);
+        if (!host->events.empty()) {
+            host->wait_waited_ms += wde::sys_monotonic_ms() - start_ms;
+            ++host->wait_wakes;
+            return WDE_OK;
+        }
+        now_ms = wde::sys_monotonic_ms();
+        if (now_ms >= deadline_ms) {
+            host->wait_waited_ms += now_ms - start_ms;
+            ++host->wait_timeouts;
+            return WDE_STATUS_TIMEOUT;
+        }
+    }
+}
+
+WDE_API int32_t WDE_CALL wde_host_get_wait_stats(
+    WidgetHost* host,
+    uint64_t* out_waits,
+    uint64_t* out_wakes,
+    uint64_t* out_timeouts,
+    uint64_t* out_waited_ms) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    if (out_waits) *out_waits = host->wait_calls;
+    if (out_wakes) *out_wakes = host->wait_wakes;
+    if (out_timeouts) *out_timeouts = host->wait_timeouts;
+    if (out_waited_ms) *out_waited_ms = host->wait_waited_ms;
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_host_begin_present_batch(WidgetHost* host) {
+    if (!check_ui_thread(host) || !host->backend) return WDE_ERR_WRONG_THREAD;
+    host->backend->begin_present_batch();
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_host_end_present_batch(WidgetHost* host) {
+    if (!check_ui_thread(host) || !host->backend) return WDE_ERR_WRONG_THREAD;
+    std::string err;
+    const int32_t rc = host->backend->end_present_batch(err);
+    if (rc < 0) set_error(host, err);
+    else clear_error(host);
+    return rc;
+}
+
+WDE_API int32_t WDE_CALL wde_host_get_render_stats(
+    WidgetHost* host,
+    uint32_t* out_presents,
+    uint32_t* out_dcomp_commits,
+    uint32_t* out_dcomp_coalesced,
+    uint32_t* out_targets,
+    uint32_t* out_upload_bytes) {
+    if (host == nullptr || !host->backend) return WDE_ERR_INVALID_ARG;
+    uint32_t presents = 0;
+    uint32_t upload_bytes = 0;
+    for (const auto* t : host->targets) {
+        if (t == nullptr) continue;
+        presents += t->present_count;
+        upload_bytes += t->upload_bytes;
+    }
+    if (out_presents) *out_presents = presents;
+    if (out_dcomp_commits) *out_dcomp_commits = host->backend->dcomp_commit_count();
+    if (out_dcomp_coalesced) *out_dcomp_coalesced = host->backend->dcomp_coalesced_count();
+    if (out_targets) *out_targets = static_cast<uint32_t>(host->targets.size());
+    if (out_upload_bytes) *out_upload_bytes = upload_bytes;
     return WDE_OK;
 }
 
@@ -1506,6 +1609,7 @@ WDE_API int32_t WDE_CALL wde_registry_count(WidgetHost* host) {
 
 WDE_API int32_t WDE_CALL wde_registry_tick_and_render(WidgetHost* host) {
     if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    host->backend->begin_present_batch();
     const uint64_t now_ms = static_cast<uint64_t>(wde::sys_monotonic_ms());
     int32_t rendered = 0;
     for (auto& e : host->registry) {
@@ -1520,6 +1624,11 @@ WDE_API int32_t WDE_CALL wde_registry_tick_and_render(WidgetHost* host) {
             if (pm) pm->last_render_ms = now_ms;
             rendered++;
         }
+    }
+    std::string err;
+    if (host->backend->end_present_batch(err) < 0) {
+        set_error(host, err);
+        if (rendered == 0) return WDE_ERR_D3D12;
     }
     return rendered;
 }

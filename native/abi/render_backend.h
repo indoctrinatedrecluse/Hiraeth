@@ -39,6 +39,10 @@ public:
 
     virtual bool decode_scene(SwapChainTarget* target, const uint8_t* bytes, uint32_t byte_len, std::string& err_out) = 0;
     virtual int32_t present_target(SwapChainTarget* target, uint32_t sync_interval, std::string& err_out) = 0;
+    virtual void begin_present_batch() = 0;
+    virtual int32_t end_present_batch(std::string& err_out) = 0;
+    virtual uint32_t dcomp_commit_count() const = 0;
+    virtual uint32_t dcomp_coalesced_count() const = 0;
 
     virtual bool recover_all_targets(uint32_t adapter_flags, const std::vector<SwapChainTarget*>& targets, std::string& err_out) = 0;
 };

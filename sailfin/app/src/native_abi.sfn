@@ -13,6 +13,17 @@ extern fn wde_abi_version() -> i32;
 extern fn wde_host_create(adapter_flags: i32, out_host: **u8) -> i32;
 extern fn wde_host_query_caps(host: *u8) -> i32;
 extern fn wde_host_pump_messages(host: *u8) -> i32;
+extern fn wde_host_wait_for_work(host: *u8, timeout_ms: i32) -> i32;
+extern fn wde_host_get_wait_stats(
+    host: *u8, out_waits: *i64, out_wakes: *i64,
+    out_timeouts: *i64, out_waited_ms: *i64
+) -> i32;
+extern fn wde_host_begin_present_batch(host: *u8) -> i32;
+extern fn wde_host_end_present_batch(host: *u8) -> i32;
+extern fn wde_host_get_render_stats(
+    host: *u8, out_presents: *i32, out_dcomp_commits: *i32,
+    out_dcomp_coalesced: *i32, out_targets: *i32, out_upload_bytes: *i32
+) -> i32;
 extern fn wde_host_get_adapter_name_utf8(host: *u8, buf: *u8, cap: i32, out_len: *i32) -> i32;
 extern fn wde_host_is_warp(host: *u8) -> i32;
 extern fn wde_host_get_debug_error_count(host: *u8) -> i32;
@@ -179,6 +190,21 @@ fn abi_version() -> i32 { return wde_abi_version(); }
 fn host_create(adapter_flags: i32, out_host: **u8) -> i32 { return wde_host_create(adapter_flags, out_host); }
 fn host_query_caps(host: *u8) -> i32 { return wde_host_query_caps(host); }
 fn host_pump_messages(host: *u8) -> i32 { return wde_host_pump_messages(host); }
+fn host_wait_for_work(host: *u8, timeout_ms: i32) -> i32 { return wde_host_wait_for_work(host, timeout_ms); }
+fn host_get_wait_stats(
+    host: *u8, out_waits: *i64, out_wakes: *i64,
+    out_timeouts: *i64, out_waited_ms: *i64
+) -> i32 {
+    return wde_host_get_wait_stats(host, out_waits, out_wakes, out_timeouts, out_waited_ms);
+}
+fn host_begin_present_batch(host: *u8) -> i32 { return wde_host_begin_present_batch(host); }
+fn host_end_present_batch(host: *u8) -> i32 { return wde_host_end_present_batch(host); }
+fn host_get_render_stats(
+    host: *u8, out_presents: *i32, out_dcomp_commits: *i32,
+    out_dcomp_coalesced: *i32, out_targets: *i32, out_upload_bytes: *i32
+) -> i32 {
+    return wde_host_get_render_stats(host, out_presents, out_dcomp_commits, out_dcomp_coalesced, out_targets, out_upload_bytes);
+}
 fn host_get_adapter_name_utf8(host: *u8, buf: *u8, cap: i32, out_len: *i32) -> i32 { return wde_host_get_adapter_name_utf8(host, buf, cap, out_len); }
 fn host_is_warp(host: *u8) -> i32 { return wde_host_is_warp(host); }
 fn host_get_debug_error_count(host: *u8) -> i32 { return wde_host_get_debug_error_count(host); }

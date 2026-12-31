@@ -782,6 +782,121 @@ void D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList*
     out_rows = row_count;
 }
 
+bool D3D12DeviceContext::create_instance_upload_buffers(SwapChainTarget* target, uint32_t capacity, std::string& err_out) {
+    if (target == nullptr || capacity == 0u || capacity > kMaxInstancesPerFrame) {
+        err_out = "create_instance_upload_buffers: invalid capacity";
+        return false;
+    }
+    CD3DX12_HEAP_PROPERTIES upload_heap(D3D12_HEAP_TYPE_UPLOAD);
+    const uint32_t inst_size = static_cast<uint32_t>(sizeof(GpuInstance) * capacity);
+    CD3DX12_RESOURCE_DESC inst_desc = CD3DX12_RESOURCE_DESC::Buffer(inst_size);
+    Microsoft::WRL::ComPtr<ID3D12Resource> new_upload[kFrameCount];
+    GpuInstance* new_mapped[kFrameCount]{};
+    D3D12_RANGE none{ 0, 0 };
+
+    auto cleanup = [&]() {
+        for (uint32_t i = 0; i < kFrameCount; ++i) {
+            if (new_upload[i] && new_mapped[i]) {
+                new_upload[i]->Unmap(0, nullptr);
+            }
+            new_mapped[i] = nullptr;
+            new_upload[i].Reset();
+        }
+    };
+
+    for (uint32_t i = 0; i < kFrameCount; ++i) {
+        HRESULT hr = device_->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &inst_desc,
+                                                       D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                       IID_PPV_ARGS(&new_upload[i]));
+        if (FAILED(hr)) {
+            err_out = hr_msg("CreateCommittedResource(Instances)", hr);
+            cleanup();
+            return false;
+        }
+        hr = new_upload[i]->Map(0, &none, reinterpret_cast<void**>(&new_mapped[i]));
+        if (FAILED(hr)) {
+            err_out = hr_msg("Map(Instances)", hr);
+            cleanup();
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i < kFrameCount; ++i) {
+        if (target->inst_upload[i] && target->inst_mapped[i]) {
+            target->inst_upload[i]->Unmap(0, nullptr);
+        }
+        target->inst_upload[i] = new_upload[i];
+        target->inst_mapped[i] = new_mapped[i];
+    }
+    target->instance_capacity = capacity;
+    target->upload_bytes = upload_bytes_for_capacity(capacity);
+    return true;
+}
+
+bool D3D12DeviceContext::ensure_instance_capacity(SwapChainTarget* target, uint32_t needed, std::string& err_out) {
+    if (target == nullptr) {
+        err_out = "ensure_instance_capacity: null target";
+        return false;
+    }
+    if (needed <= target->instance_capacity) return true;
+
+    drain_gpu();
+    uint32_t cap = std::max(target->instance_capacity, kInitialInstancesPerFrame);
+    while (cap < needed && cap < kMaxInstancesPerFrame) cap *= 2u;
+    if (cap > kMaxInstancesPerFrame) cap = kMaxInstancesPerFrame;
+    if (cap < needed) {
+        err_out = "ensure_instance_capacity: instance capacity exceeded";
+        return false;
+    }
+    if (!create_instance_upload_buffers(target, cap, err_out)) return false;
+    log_msg(kLogInfo, "Instance upload buffers resized to " + std::to_string(cap) + " instances");
+    return true;
+}
+
+uint32_t D3D12DeviceContext::upload_bytes_for_capacity(uint32_t capacity) const {
+    const uint32_t cb_size = align_up(static_cast<uint32_t>(sizeof(FrameConstants)), 256u);
+    const uint32_t inst_size = static_cast<uint32_t>(sizeof(GpuInstance) * capacity);
+    return (cb_size + inst_size) * kFrameCount;
+}
+
+bool D3D12DeviceContext::commit_composition_locked(bool force, const char* op, std::string& err_out) {
+    if (!dcomp_device_) return true;
+    if (!force && !composition_dirty_) return true;
+
+    const uint32_t pending = composition_pending_presents_;
+    const HRESULT hr = dcomp_device_->Commit();
+    composition_commit_count_++;
+    composition_dirty_ = false;
+    composition_pending_presents_ = 0;
+    if (FAILED(hr)) {
+        err_out = hr_msg(op != nullptr ? op : "dcomp_device_->Commit()", hr);
+        log_msg(kLogWarn, err_out);
+        return false;
+    }
+    if (pending > 1u) {
+        composition_coalesced_count_ += pending - 1u;
+    }
+    return true;
+}
+
+void D3D12DeviceContext::begin_present_batch() {
+    composition_batch_depth_++;
+}
+
+int32_t D3D12DeviceContext::end_present_batch(std::string& err_out) {
+    if (composition_batch_depth_ == 0u) {
+        err_out = "end_present_batch: no active present batch";
+        return WDE_ERR_INVALID_ARG;
+    }
+    composition_batch_depth_--;
+    if (composition_batch_depth_ == 0u && composition_dirty_) {
+        if (!commit_composition_locked(false, "dcomp_device_->Commit() (present batch)", err_out)) {
+            return WDE_ERR_D3D12;
+        }
+    }
+    return WDE_OK;
+}
+
 void D3D12DeviceContext::wait_for_fence(uint64_t value) {
     if (!fence_ || fence_event_ == nullptr || value == 0u) return;
     if (fence_->GetCompletedValue() < value) {
@@ -854,8 +969,9 @@ bool D3D12DeviceContext::create_target(SwapChainTarget* target, void* native_hwn
     if (FAILED(hr)) { err_out = hr_msg("CreateVisual", hr); return false; }
     target->dcomp_visual->SetContent(target->swap_chain.Get());
     target->dcomp_target->SetRoot(target->dcomp_visual.Get());
-    if (FAILED(dcomp_device_->Commit())) {
-        log_msg(kLogWarn, "dcomp_device_->Commit() returned failure in create_target");
+    {
+        std::string commit_err;
+        commit_composition_locked(true, "dcomp_device_->Commit() in create_target", commit_err);
     }
 
     D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
@@ -867,24 +983,21 @@ bool D3D12DeviceContext::create_target(SwapChainTarget* target, void* native_hwn
     if (!create_target_rtvs(target, err_out)) return false;
 
     CD3DX12_HEAP_PROPERTIES upload_heap(D3D12_HEAP_TYPE_UPLOAD);
-    const uint32_t cb_size = align_up(sizeof(FrameConstants), 256u);
-    const uint32_t inst_size = static_cast<uint32_t>(sizeof(GpuInstance) * kMaxInstancesPerFrame);
+    const uint32_t cb_size = align_up(static_cast<uint32_t>(sizeof(FrameConstants)), 256u);
     CD3DX12_RESOURCE_DESC cb_desc = CD3DX12_RESOURCE_DESC::Buffer(cb_size);
-    CD3DX12_RESOURCE_DESC inst_desc = CD3DX12_RESOURCE_DESC::Buffer(inst_size);
     D3D12_RANGE none{ 0, 0 };
 
+    target->instance_capacity = 0;
+    target->upload_bytes = 0;
     for (uint32_t i = 0; i < kFrameCount; ++i) {
         hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&target->allocators[i]));
         if (FAILED(hr)) { err_out = hr_msg("CreateCommandAllocator", hr); return false; }
         hr = device_->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &cb_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&target->cb_upload[i]));
         if (FAILED(hr)) { err_out = hr_msg("CreateCommittedResource(CB)", hr); return false; }
         target->cb_upload[i]->Map(0, &none, reinterpret_cast<void**>(&target->cb_mapped[i]));
-
-        hr = device_->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &inst_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&target->inst_upload[i]));
-        if (FAILED(hr)) { err_out = hr_msg("CreateCommittedResource(Instances)", hr); return false; }
-        target->inst_upload[i]->Map(0, &none, reinterpret_cast<void**>(&target->inst_mapped[i]));
         target->fence_values[i] = 0;
     }
+    if (!create_instance_upload_buffers(target, kInitialInstancesPerFrame, err_out)) return false;
 
     hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, target->allocators[0].Get(), pso_.Get(), IID_PPV_ARGS(&target->cmd_list));
     if (FAILED(hr)) { err_out = hr_msg("CreateCommandList", hr); return false; }
@@ -947,7 +1060,8 @@ void D3D12DeviceContext::destroy_target_resources(SwapChainTarget* target) {
         target->dcomp_visual->SetContent(nullptr);
     }
     if (dcomp_device_) {
-        dcomp_device_->Commit();
+        std::string commit_err;
+        commit_composition_locked(true, "dcomp_device_->Commit() in destroy_target_resources", commit_err);
     }
     for (uint32_t i = 0; i < kFrameCount; ++i) {
         if (target->cb_upload[i] && target->cb_mapped[i]) {
@@ -964,6 +1078,8 @@ void D3D12DeviceContext::destroy_target_resources(SwapChainTarget* target) {
         target->back_buffers[i].Reset();
         target->fence_values[i] = 0;
     }
+    target->instance_capacity = 0;
+    target->upload_bytes = 0;
     target->cmd_list.Reset();
     target->rtv_heap.Reset();
     target->dcomp_visual.Reset();
@@ -1249,6 +1365,9 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
         return WDE_ERR_D3D12;
     }
 
+    const uint32_t inst_count = static_cast<uint32_t>(target->pending_instances.size());
+    if (!ensure_instance_capacity(target, inst_count, err_out)) return WDE_ERR_D3D12;
+
     const uint32_t frame_idx = target->swap_chain->GetCurrentBackBufferIndex();
     if (frame_idx >= kFrameCount || !target->back_buffers[frame_idx] || !target->allocators[frame_idx] ||
         !target->cb_upload[frame_idx] || !target->inst_upload[frame_idx]) {
@@ -1278,8 +1397,11 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(target->phys_w), static_cast<float>(target->phys_h), 0.0f, 1.0f };
     target->cmd_list->RSSetViewports(1, &vp);
 
-    const uint32_t inst_count = static_cast<uint32_t>(target->pending_instances.size());
     if (inst_count > 0u && !target->pending_batches.empty()) {
+        if (inst_count > target->instance_capacity) {
+            err_out = "present_target: instance count exceeds upload buffer capacity";
+            return WDE_ERR_D3D12;
+        }
         FrameConstants fc{ static_cast<float>(target->phys_w), static_cast<float>(target->phys_h), 0.0f, 0.0f };
         std::memcpy(target->cb_mapped[frame_idx], &fc, sizeof(fc));
         std::memcpy(target->inst_mapped[frame_idx], target->pending_instances.data(), static_cast<size_t>(inst_count) * sizeof(GpuInstance));
@@ -1330,8 +1452,11 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
         atlas_.clear_dirty_range(uploaded_start, uploaded_rows);
     }
 
-    if (FAILED(dcomp_device_->Commit())) {
-        log_msg(kLogWarn, "dcomp_device_->Commit() failed after Present");
+    composition_dirty_ = true;
+    composition_pending_presents_++;
+    if (composition_batch_depth_ == 0u) {
+        std::string commit_err;
+        commit_composition_locked(false, "dcomp_device_->Commit() after Present", commit_err);
     }
 
     const uint64_t sig = next_fence_value_++;
@@ -1388,6 +1513,9 @@ int32_t D3D12DeviceContext::get_debug_error_count() const {
 }
 
 void D3D12DeviceContext::shutdown() {
+    composition_batch_depth_ = 0;
+    composition_dirty_ = false;
+    composition_pending_presents_ = 0;
     drain_gpu();
     for (auto& kv : textures_) {
         kv.second.gpu_tex.Reset();

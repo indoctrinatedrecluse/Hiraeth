@@ -14,19 +14,19 @@
 
 Hiraeth is a native Windows x64 desktop widget engine in the spirit of Rainmeter, built deliberately on **Sailfin** and **Direct3D 12** (with Microsoft's **D3DX12** helpers and **DirectComposition**).
 
-The core philosophy is **explicit separation of authority**: Sailfin owns application orchestration, centralized scheduling, policy, and first-party widgets, while a C++20 native backend behind a narrow, scalar-only **C ABI v7** façade owns COM interfaces, Win32 HWNDs, DirectComposition visual trees, GPU fences, resource lifetimes, DirectWrite glyph rasterization, and sandboxed declarative plugin execution. Third-party widgets run through a capability-enforced declarative manifest runtime (`widget.toml` v1) rather than executing arbitrary native code, and the engine dogfoods its own D3D12 pipeline to render its interactive Widget Manager Panel.
+The core philosophy is **explicit separation of authority**: Sailfin owns application orchestration, event-driven scheduling, policy, and first-party widgets, while a C++20 native backend behind a narrow, scalar-only **C ABI v7** façade owns COM interfaces, Win32 HWNDs, DirectComposition visual trees with batched commits, right-sized per-target upload buffers, GPU fences, resource lifetimes, DirectWrite glyph rasterization, the shared `widget.toml` v1 validator, and sandboxed declarative plugin execution. Third-party widgets run through the capability-enforced `widget.toml` v1 contract and an optional sandboxed `.hscript` behavior script rather than executing arbitrary native code, and the engine dogfoods its own D3D12 pipeline to render its interactive Widget Manager Panel with searchable sectionized widget-authoring Docs.
 
 ## Scope
 
 **In scope**
-- Direct3D 12 rendering from day one via a swappable `IRenderBackend` interface (no D3D11 fallback renderer).
+- Direct3D 12 rendering from day one via a swappable `IRenderBackend` interface (no D3D11 fallback renderer), with fence-tracked two-frame command/upload rings, geometric per-target instance upload buffers (`256 → 512 → 1024 → 2048 → 4096`), and present-batch-coalesced DirectComposition commits.
 - Hybrid-GPU-friendly adapter selection (`DXGI_GPU_PREFERENCE_MINIMUM_POWER` default, WARP software fallback).
 - Per-pixel premultiplied-alpha desktop transparency using `WS_EX_NOREDIRECTIONBITMAP`, `CreateSwapChainForComposition`, and DirectComposition.
 - Per-Monitor V2 DPI scaling, mixed-DPI resize handling, display-disconnect clamping, native `HTCAPTION` dragging, interactive resizing with persisted dimensions and dynamic frame border sizing, magnetic snapping to work-area edges and sibling widgets, per-widget custom right-click context menus, custom frame styles (`glass`, `glow`, `pill`, `minimal`, `none`), optional DWM Acrylic/Mica backdrops, cross-process hit-mask click-through, and global recovery hotkeys (`Ctrl+Alt+Shift+M` / `Ctrl+Alt+Shift+R`).
 - Unified `'WDE2'` (backward-compatible with `'WDE1'`) flat command stream supporting SDF rounded rects, gradients, capsule lines, circular ring gauges, grayscale DirectWrite text atlas, user RGBA8 textures, scissor clip stacks, opacity stacks, and 2D transforms.
-- Unified dynamic widget registry combining built-in Sailfin widgets (`clock`, `sysmon`, `status`, `sparkline`, `pomodoro`, `dock`) and unlimited declarative `plugins/*/widget.toml` skins (`minimal-clock`, `compact-stats`, `power-pill`, `focus-glow`) under a shared atomically persisted `[widget.<id>]` state store (including per-widget `user_flags`), with one-shot eased lerp animations that settle back to zero idle GPU presents.
-- Runtime capability enforcement (`clock`, `system.metrics`, `battery`, `filesystem.read`, `network`, `media`, `process`) with a Manager Panel toggle for the three safe capabilities (high-risk grants require explicit per-cap calls), hot reload via file timestamps, `.hwidget` packaging/installation with mandatory SHA-256 verification, single-instance guard, Start-with-Windows toggle, system tray icon, and a self-hosted D3D12 Widget Manager Panel.
-- Pull-based structured logging (`LogRing`), explicit D3D12 device-loss detection/recovery (retaining CPU copies of user textures), and automated CTest + `--self-test` verification with D3D12 Debug Layer validation.
+- Unified dynamic widget registry combining built-in Sailfin widgets (`clock`, `sysmon`, `status`, `sparkline`, `pomodoro`, `dock`) and unlimited declarative `plugins/*/widget.toml` skins (`compact-stats`, `focus-glow`, `minimal-clock`, `power-pill`, `script-demo`) under a shared atomically persisted `[widget.<id>]` state store (including per-widget `user_flags`), with one-shot eased lerp animations that settle back to zero idle GPU presents.
+- Shared `widget.toml` v1 contract validator (runtime, standalone CLI, packaging/install scripts, and tests) with fixed file conventions (`widget.toml`, `.hscript`, `.hwidget`), optional sandboxed `.hscript` behavior scripting (`on_load` / `on_tick` / `on_click`, element overrides, capability-gated data, bounded execution), runtime capability enforcement (`clock`, `system.metrics`, `battery`, `filesystem.read`, `network`, `media`, `process`) with Manager Panel toggles for safe capabilities, hot reload via file timestamps, `.hwidget` packaging/installation with mandatory SHA-256 verification, single-instance guard, Start-with-Windows toggle, system tray icon, and a self-hosted D3D12 Widget Manager Panel with All/Plugins/Built-in/Issues/Docs filters and dynamic searchable documentation.
+- Pull-based structured logging (`LogRing`), explicit D3D12 device-loss detection/recovery (retaining CPU copies of user textures), host render diagnostics (`wde_host_get_render_stats` for presents, DComp commits, coalesced presents, targets, and upload bytes), event-driven host wait (`wde_host_wait_for_work` sleeping on Win32 messages, the ~250 ms data tick, or active animation frames, with `wde_host_get_wait_stats` wake diagnostics), and automated CTest + `--self-test` verification with D3D12 Debug Layer validation.
 
 **Out of scope**
 - Cross-platform Linux/macOS desktop backends (Windows x64 desktop first).
@@ -39,17 +39,17 @@ The core philosophy is **explicit separation of authority**: Sailfin owns applic
 
 | Layer | Technology | Role |
 |---|---|---|
-| Host & policy language | Sailfin `0.12.0` (`x86_64-pc-windows-msvc`) | Application core, centralized scheduler, built-in widgets, and effect-checked FFI caller |
-| Native boundary | C ABI v7 (`renderer_api.h`) + `IRenderBackend` | Opaque handles, scalar primitives, UTF-8 byte spans, flat `'WDE2'` command buffers, pull-based events and logs |
-| Native backend | C++20 (MSVC `14.52`, `/W4 /permissive-`) | Owns COM objects, lifetimes, exceptions, thread affinity, plugins, state store, and platform integration |
-| Graphics API | Direct3D 12 + DXGI 1.6 | Single shared low-power device, direct queue, fence-tracked frame rings, descriptors, PSOs, and barriers |
+| Host & policy language | Sailfin `0.12.0` (`x86_64-pc-windows-msvc`) | Application core, event-driven scheduler, built-in widgets, and effect-checked FFI caller |
+| Native boundary | C ABI v7 (`renderer_api.h`) + `IRenderBackend` | Opaque handles, scalar primitives, UTF-8 byte spans, flat `'WDE2'` command buffers, present batching/render stats, pull-based events and logs |
+| Native backend | C++20 (MSVC `14.52`, `/W4 /permissive-`) | Owns COM objects, lifetimes, exceptions, thread affinity, shared manifest validator, behavior-script VM, docs index, plugins, state store, and platform integration |
+| Graphics API | Direct3D 12 + DXGI 1.6 | Single shared low-power device, direct queue, fence-tracked 2-frame command/upload rings, batched DirectComposition commits, geometric per-target upload-buffer sizing, descriptors, PSOs, and barriers |
 | D3D12 helpers | Microsoft `DirectX-Headers` (`d3dx12*.h` `v1.613.1`) | Vendored header-only helpers matched to inbox Windows 11 SDK `10.0.26100.0` |
 | Shaders | HLSL (`vs_5_1` / `ps_5_1` via `D3DCompile`) | Unified instanced SDF uber-shader (rounded rects, gradients, lines, rings, glyph quads, RGBA8 textures) |
 | Windowing & composition | Win32 + DWM + DirectComposition | `WS_POPUP` + `WS_EX_NOREDIRECTIONBITMAP`, `CreateSwapChainForComposition`, Per-Monitor V2 DPI, tray icon, hit-zones |
 | Text rendering | DirectWrite (`IDWriteGlyphRunAnalysis`) | Subpixel coverage averaged into a shelf-packed `1024x1024` `R8_UNORM` grayscale atlas with partial-row uploads |
 | Telemetry & OS services | Win32 / IP Helper / Registry (`GetSystemTimes`, `GlobalMemoryStatusEx`, `GetSystemPowerStatus`, `GetIfTable2`) | Local clock, CPU/RAM, battery, network KB/s, Windows Light/Dark theme, shell open, autostart toggle, single-instance mutex, and atomic state saves |
-| Plugin runtime | Embedded `widget.toml` v1 evaluator | Declarative layout parser, safe template tokens, hard quotas, capability audit, and timestamp hot reload |
-| Build & verification | CMake, Ninja, CTest, LLVM/LLD `23.1.7`, PowerShell | Builds `wde_native.dll`, `hiraeth.exe`, `wde_hardening_tests.exe`, and `.hwidget` packages |
+| Plugin runtime | Shared `widget.toml` v1 validator + sandboxed `.hscript` runtime | Declarative layout parser, safe template tokens, hard quotas, capability audit, timestamp hot reload, bounded event-driven element overrides, zones, and loader Docs indexing |
+| Build & verification | CMake, Ninja, CTest, LLVM/LLD `23.1.7`, PowerShell | Builds `wde_native.dll`, `hiraeth.exe`, `wde_hardening_tests.exe`, `wde_validate_manifest.exe`, and `.hwidget` packages; runs contract/scripting/docs tests and the D3D12 self-test |
 
 ## Architecture Diagram
 
@@ -60,7 +60,7 @@ Sailfin never touches COM pointers, vtables, C++ exceptions, or by-value C struc
 ```mermaid
 flowchart TB
     subgraph Sailfin["Sailfin Application Layer (Policy & Orchestration)"]
-        App["main.sfn (Lifecycle & Centralized Scheduler)"]
+        App["main.sfn (Lifecycle, Present Batching & Scheduler)"]
         Builtins["First-Party Widgets (Clock, SysMon, Status, Sparkline, Pomodoro, Dock)"]
         ABIWrap["native_abi.sfn (Unmangled C Wrappers)"]
         App --> Builtins
@@ -68,7 +68,7 @@ flowchart TB
         Builtins --> ABIWrap
     end
 
-    ABI["C ABI v7 Boundary (renderer_api.h)<br/>Opaque handles • Scalars • UTF-8 spans • 'WDE2' command stream"]
+    ABI["C ABI v7 Boundary (renderer_api.h)<br/>Opaque handles • Scalars • UTF-8 spans • 'WDE2' command stream • Batch/Stats APIs"]
     ABIWrap --> ABI
 
     subgraph Native["C++20 Native Backend (wde_native.dll)"]
@@ -76,9 +76,10 @@ flowchart TB
         Log["LogRing (Pull-Based Diagnostics)"]
         WinMgr["Win32 Window Manager & Tray Icon<br/>(DPI V2 • Hit-Zones • Click-Through • Z-Order)"]
         Registry["Unified Widget Registry & StateStore ([widget.id])"]
-        Plugins["Declarative Plugin Runtime (widget.toml v1 + Caps)"]
+        Plugins["Shared Manifest Validator + Plugin Runtime<br/>(widget.toml v1 • .hscript Sandbox • Caps)"]
+        Docs["Sectionized Widget Docs & Search Index"]
         Providers["OS Providers (Clock • CPU/RAM • Battery • Net • Theme • Autostart)"]
-        ManagerUI["Dogfooded Widget Manager Panel"]
+        ManagerUI["Dogfooded Widget Manager Panel<br/>(All/Plugins/Built-in/Issues/Docs)"]
         BackendIf["IRenderBackend Interface"]
 
         ABI --> Facade
@@ -89,19 +90,22 @@ flowchart TB
         Facade --> ManagerUI
         Registry --> Plugins
         ManagerUI --> Registry
+        ManagerUI --> Docs
         Facade --> BackendIf
     end
 
     subgraph GPU["Direct3D 12 Backend (Single Shared Device)"]
         DXGI["DXGI 1.6 (MINIMUM_POWER / WARP Fallback)"]
-        D3D["D3D12 Device, Direct Queue & Fence Ring"]
+        D3D["D3D12 Device, Direct Queue, Fence & 2-Frame Rings"]
+        Upload["Right-Sized Per-Target Upload Buffers<br/>(256 → 4096 Instances)"]
         DWrite["DirectWrite -> Partial-Row R8_UNORM Glyph Atlas"]
         TexCache["RGBA8 Texture Cache (CPU Copy for Recovery)"]
         Shader["HLSL SDF Uber-Shader & Clip/Opacity Batches"]
-        DComp["DirectComposition Visual Tree (Premultiplied Alpha)"]
+        DComp["DirectComposition Visual Tree<br/>(Batched Commit, Premultiplied Alpha)"]
 
         BackendIf --> DXGI
         BackendIf --> D3D
+        D3D --> Upload
         D3D --> DWrite
         D3D --> TexCache
         D3D --> Shader
@@ -123,25 +127,34 @@ sequenceDiagram
     participant GPU as D3D12 Backend
     participant DWM as Windows DWM
 
-    loop Every coalesced tick (~250ms, 30ms message pump)
+    loop Every host cycle (event-driven wait until Win32 event, 250ms tick, or active animation frame)
         Sched->>Facade: wde_host_pump_messages()
         Win-->>Facade: Normalized events (Resize / DPI / Moved / ZoneClick / Hotkey / DeviceLost)
         Sched->>Facade: wde_host_poll_event()
+        Sched->>Facade: wde_host_begin_present_batch()
 
         alt Data unchanged (scene clean)
             Sched->>GPU: wde_renderer_present()
-            GPU-->>Sched: WDE_OK (0 GPU presents, 0 wakes)
+            GPU-->>Sched: WDE_OK (0 GPU presents, 0 commits)
         else Scene dirty or resized
             Sched->>Facade: wde_scene_* / wde_plugin_render() -> 'WDE2' bytes
             Facade->>GPU: decode_scene() (SDF / Clip Stack / Opacity / DirectWrite)
+            GPU->>GPU: Ensure upload capacity (grow 256 → 512 … only on demand)
             GPU->>GPU: Wait frame fence & reset allocator
             opt New glyphs rasterized
                 GPU->>GPU: CopyTextureRegion (dirty row strip only)
             end
             GPU->>GPU: Execute DrawBatch list (scissor + texture slot)
-            GPU->>DWM: SwapChain::Present() + IDCompositionDevice::Commit()
+            GPU->>DWM: SwapChain::Present()
             GPU->>GPU: Signal monotonically increasing fence
         end
+
+        Sched->>Facade: wde_host_end_present_batch()
+        Facade->>GPU: One IDCompositionDevice::Commit() for all dirty targets
+        GPU->>DWM: Batched visual-tree updates
+
+        Sched->>Facade: wde_host_wait_for_work(next tick / animation frame)
+        Facade->>Win: MsgWaitForMultipleObjectsEx (wakes on message, tick, or frame)
 
         opt DXGI_ERROR_DEVICE_REMOVED / RESET
             GPU-->>Facade: WDE_ERR_DEVICE_LOST + GetDeviceRemovedReason() -> LogRing
@@ -161,27 +174,30 @@ flowchart LR
     subgraph Sources["Widget Sources"]
         Builtin["First-Party Sailfin Widgets<br/>(clock, sysmon, status, sparkline, pomodoro, dock)"]
         Pkg["Packaged Skins (.hwidget + .sha256)"]
-        Folder["plugins/*/widget.toml<br/>(Hot-Reloaded via GetFileTime)"]
+        Folder["plugins/*/widget.toml<br/>+ optional behavior.hscript<br/>(Hot-Reloaded via GetFileTime)"]
         Pkg -->|"install_plugin.ps1 (verify SHA-256)"| Folder
     end
 
     subgraph Gate["Runtime Policy & Capability Gate"]
-        Parser["TOML v1 Parser & Hard Quotas<br/>(64 elements • 256B text • >=100ms)"]
+        Parser["Shared Validator (widget.toml v1 + .hscript)<br/>(64 elements • 16 zones • 64KiB script)"]
         Caps["Capability Enforcement<br/>Auto-grant: clock, system.metrics, battery<br/>Deny by default: network, process, fs, media"]
+        Behavior["Sandboxed .hscript Runtime<br/>(on_load / on_tick / on_click • 20k step budget)"]
         Audit["Denied Attempt Counter & LogRing"]
         Folder --> Parser --> Caps
-        Caps -->|ungranted token| Audit
+        Parser --> Behavior
+        Caps -->|ungranted token or get()| Audit
+        Behavior -->|element overrides & zones| Reg
+        Caps -->|granted templates only| Reg
     end
 
     subgraph Core["Unified Runtime & Persistence"]
         Reg["Dynamic Widget Registry (unlimited slots)"]
         Store["StateStore ([widget.id])<br/>x, y, w, h, monitor_id, enabled, flags, opacity, grants, user_flags"]
-        Panel["D3D12 Widget Manager Panel<br/>(Hit-Zones: ON/OFF, CT, TOP, ALPHA, CAP, Autostart, Reload)"]
+        Panel["D3D12 Widget Manager Panel<br/>(All/Plugins/Built-in/Issues/Docs • ON/OFF, CT, TOP, ALPHA, CAP • searchable docs)"]
         Builtin --> Reg
-        Caps -->|granted tokens only| Reg
         Store <--> Reg
         Panel <--> Reg
     end
 
-    Reg -->|"'WDE2' command stream"| Renderer["Shared D3D12 + DirectComposition Renderer"]
+    Reg -->|"'WDE2' command stream"| Renderer["Shared D3D12 + Batched DComp Renderer<br/>(Right-Sized Upload Buffers)"]
 ```
