@@ -268,8 +268,9 @@ fn main() -> i32 ![io] {
     if !assert_ok("scene_create", scene_create(ptr_slot as **u8), host) { return 3; }
     let scene: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
 
-    // TRANSPARENT(1) | DESKTOP_ZORDER(2) | DRAGGABLE(16) | RESIZABLE(64) = 83.
-    let win_flags: i32 = 83;
+    // TRANSPARENT(1) | DESKTOP_ZORDER(2) | DRAGGABLE(16) = 19.
+    // Built-in widgets have fixed logical dimensions, so they are not RESIZABLE.
+    let win_flags: i32 = 19;
     let t_clock: string = "Hiraeth Clock";
     let t_sysmon: string = "Hiraeth Metrics";
     let t_status: string = "Hiraeth Status";
@@ -567,6 +568,7 @@ fn main() -> i32 ![io] {
                 } else if kind == 10 {
                     let _ = renderer_recover_device(host);
                     last_sec = -1;
+                    last_tick_ms = 0;
                 } else if kind == 16 && wid == id_clock_win {
                     if ea == 7001 { clock_24h = !clock_24h; }
                     if ea == 7002 { clock_secs = !clock_secs; }
@@ -602,6 +604,7 @@ fn main() -> i32 ![io] {
                             let _ = renderer_present(ren_pomo, 0);
                         }
                         last_sec = -1;
+                        last_tick_ms = 0;
                     }
                 }
             }
@@ -660,8 +663,9 @@ fn main() -> i32 ![io] {
                     if pomo_running {
                         if pomo_remain_sec > 0 {
                             pomo_remain_sec = pomo_remain_sec - 1;
-                        } else {
-                            // Auto-toggle Focus <-> Break when countdown finishes.
+                        }
+                        if pomo_remain_sec <= 0 {
+                            // Auto-toggle Focus <-> Break when the countdown reaches zero.
                             pomo_is_break = !pomo_is_break;
                             if pomo_is_break { pomo_total_sec = 300; } else { pomo_total_sec = 1500; }
                             pomo_remain_sec = pomo_total_sec;
@@ -698,9 +702,10 @@ fn main() -> i32 ![io] {
                         host_get_debug_error_count(host));
                     let _ = renderer_present(ren_status, 0);
 
-                    let _ = registry_tick_and_render(host);
                     if manager_is_visible(host) != 0 { let _ = manager_render(host); }
                 }
+                // Render plugins on the 4 Hz tick; per-plugin refresh_ms throttles actual presents.
+                let _ = registry_tick_and_render(host);
             }
 
             sys_sleep_ms(30);

@@ -35,6 +35,23 @@ float parse_f32(const std::string& s, float fb) {
     return (end != s.c_str()) ? v : fb;
 }
 
+bool is_safe_section_id(const std::string& id) {
+    if (id.empty() || id.size() > 128) return false;
+    for (unsigned char c : id) {
+        if (c < 0x20 || c == 0x7f || c == '[' || c == ']') return false;
+    }
+    return true;
+}
+
+std::string sanitize_value(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back((c == '\r' || c == '\n' || c == 0x7f) ? ' ' : static_cast<char>(c));
+    }
+    return out;
+}
+
 }  // namespace
 
 bool StateStore::load(const std::string& path_utf8) {
@@ -103,6 +120,7 @@ bool StateStore::save(const std::string& path_utf8) const {
     oss << "# Hiraeth unified per-widget state store (v1)\n";
     for (const auto& k : keys) {
         const auto& e = entries_.at(k);
+        if (!is_safe_section_id(e.id)) continue;
         oss << "\n[widget." << e.id << "]\n";
         oss << "x=" << e.x << "\n";
         oss << "y=" << e.y << "\n";
@@ -115,7 +133,7 @@ bool StateStore::save(const std::string& path_utf8) const {
         oss << "opacity=" << e.opacity << "\n";
         if (e.has_grants) oss << "granted_caps=" << e.granted_caps << "\n";
         if (e.has_user_flags) oss << "user_flags=" << e.user_flags << "\n";
-        if (!e.monitor_id.empty()) oss << "monitor_id=" << e.monitor_id << "\n";
+        if (!e.monitor_id.empty()) oss << "monitor_id=" << sanitize_value(e.monitor_id) << "\n";
     }
     const std::string out = oss.str();
     return sys_write_file_utf8(

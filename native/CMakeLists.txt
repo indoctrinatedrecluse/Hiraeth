@@ -18,10 +18,16 @@ add_library(wde_native SHARED
     registry/state_store.cpp
     ui/manager_panel.h
     ui/manager_panel.cpp
+    ui/widget_docs.h
+    ui/widget_docs.cpp
     text/glyph_atlas.h
     text/glyph_atlas.cpp
     d3d12/d3d12_backend.h
     d3d12/d3d12_backend.cpp
+    plugins/manifest_contract.h
+    plugins/manifest_contract.cpp
+    plugins/behavior_script.h
+    plugins/behavior_script.cpp
     plugins/plugin_runtime.h
     plugins/plugin_runtime.cpp
     providers/sys_metrics.h
@@ -74,10 +80,27 @@ enable_testing()
 
 add_executable(wde_hardening_tests
     tests/wde_hardening_tests.cpp
+    plugins/manifest_contract.cpp
+    plugins/behavior_script.cpp
+    ui/widget_docs.cpp
 )
-target_include_directories(wde_hardening_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/abi)
+target_include_directories(wde_hardening_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/abi
+    ${CMAKE_CURRENT_SOURCE_DIR}/plugins
+)
 target_link_libraries(wde_hardening_tests PRIVATE wde_native)
 if(MSVC)
     target_compile_options(wde_hardening_tests PRIVATE /W4 /permissive- /EHsc)
 endif()
 add_test(NAME wde_hardening_tests COMMAND wde_hardening_tests)
+
+add_executable(wde_validate_manifest
+    validator/wde_validate_manifest.cpp
+    plugins/manifest_contract.cpp
+    plugins/behavior_script.cpp
+)
+target_include_directories(wde_validate_manifest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/plugins)
+if(MSVC)
+    target_compile_options(wde_validate_manifest PRIVATE /W4 /permissive- /EHsc)
+endif()
+add_test(NAME wde_validate_manifest_shipped COMMAND wde_validate_manifest "${CMAKE_CURRENT_SOURCE_DIR}/../plugins")

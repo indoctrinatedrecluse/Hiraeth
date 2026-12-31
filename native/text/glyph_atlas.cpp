@@ -85,12 +85,14 @@ bool GlyphAtlas::initialize(std::string& err_out) {
     }
     pixels_.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize, 0u);
     cache_.clear();
+    format_cache_.clear();
     shelf_x_ = 1;
     shelf_y_ = 1;
     shelf_h_ = 0;
     dirty_ = true;
     dirty_min_row_ = 0;
     dirty_max_row_ = kAtlasSize - 1;
+    needs_reset_ = false;
     return true;
 }
 
@@ -103,6 +105,7 @@ void GlyphAtlas::reset_cache() {
     dirty_ = true;
     dirty_min_row_ = 0;
     dirty_max_row_ = kAtlasSize - 1;
+    needs_reset_ = false;
 }
 
 bool GlyphAtlas::pack_rect(uint32_t w, uint32_t h, uint32_t& out_x, uint32_t& out_y) {
@@ -111,6 +114,10 @@ bool GlyphAtlas::pack_rect(uint32_t w, uint32_t h, uint32_t& out_x, uint32_t& ou
         out_x = 0;
         out_y = 0;
         return true;
+    }
+    // A single glyph larger than the atlas can never be packed.
+    if (w + pad * 2u >= kAtlasSize || h + pad * 2u >= kAtlasSize) {
+        return false;
     }
     if (shelf_x_ + w + pad >= kAtlasSize) {
         shelf_x_ = 1u;
@@ -127,12 +134,42 @@ bool GlyphAtlas::pack_rect(uint32_t w, uint32_t h, uint32_t& out_x, uint32_t& ou
     return true;
 }
 
+IDWriteTextFormat* GlyphAtlas::get_or_create_format(float font_size_px) {
+    const int key = static_cast<int>(std::lround(font_size_px * 10.0f));
+    auto it = format_cache_.find(key);
+    if (it != format_cache_.end()) {
+        return it->second.Get();
+    }
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
+    HRESULT hr = factory_->CreateTextFormat(
+        L"Segoe UI",
+        nullptr,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        font_size_px,
+        L"en-us",
+        format.GetAddressOf());
+    if (FAILED(hr) || !format) return nullptr;
+    format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    IDWriteTextFormat* raw = format.Get();
+    format_cache_.emplace(key, std::move(format));
+    return raw;
+}
+
 const AtlasEntry* GlyphAtlas::get_or_rasterize(IDWriteFontFace* face, uint16_t glyph_index, float font_size_px) {
+    if (face == nullptr) return nullptr;
+    if (needs_reset_) return nullptr;
+    constexpr size_t kMaxCachedGlyphs = 16384;
+    if (cache_.size() >= kMaxCachedGlyphs) {
+        needs_reset_ = true;
+        return nullptr;
+    }
     const uint16_t size_tenths = static_cast<uint16_t>(std::clamp(std::lround(font_size_px * 10.0f), 10L, 65000L));
     const GlyphKey key{ reinterpret_cast<uintptr_t>(face), glyph_index, size_tenths };
     auto it = cache_.find(key);
     if (it != cache_.end()) {
-        return &it->second;
+        return &it->second.entry;
     }
 
     DWRITE_GLYPH_RUN run{};
@@ -180,10 +217,10 @@ const AtlasEntry* GlyphAtlas::get_or_rasterize(IDWriteFontFace* face, uint16_t g
         uint32_t px = 0;
         uint32_t py = 0;
         if (!pack_rect(w, h, px, py)) {
-            reset_cache();
-            if (!pack_rect(w, h, px, py)) {
-                return nullptr;
-            }
+            // Defer the full atlas reset until the next scene so quads already
+            // emitted earlier in this scene keep valid atlas coordinates.
+            needs_reset_ = true;
+            return nullptr;
         }
         std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3u);
         hr = analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, rgb.data(), static_cast<UINT32>(rgb.size()));
@@ -210,8 +247,11 @@ const AtlasEntry* GlyphAtlas::get_or_rasterize(IDWriteFontFace* face, uint16_t g
         dirty_max_row_ = std::max(dirty_max_row_, std::min(kAtlasSize - 1u, py + h - 1u));
     }
 
-    auto [ins, ok] = cache_.emplace(key, entry);
-    return &ins->second;
+    CachedGlyph cached{};
+    cached.entry = entry;
+    cached.face = face;
+    auto [ins, ok] = cache_.emplace(key, std::move(cached));
+    return &ins->second.entry;
 }
 
 void GlyphAtlas::layout_text(
@@ -226,21 +266,11 @@ void GlyphAtlas::layout_text(
     const std::wstring wtext = utf8_to_wide(utf8, utf8_len);
     if (wtext.empty()) return;
 
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
-    HRESULT hr = factory_->CreateTextFormat(
-        L"Segoe UI",
-        nullptr,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL,
-        font_size_px,
-        L"en-us",
-        format.GetAddressOf());
-    if (FAILED(hr) || !format) return;
-    format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    IDWriteTextFormat* format = get_or_create_format(font_size_px);
+    if (format == nullptr) return;
 
     Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-    hr = factory_->CreateTextLayout(wtext.c_str(), static_cast<UINT32>(wtext.size()), format.Get(), 4096.0f, 512.0f, layout.GetAddressOf());
+    HRESULT hr = factory_->CreateTextLayout(wtext.c_str(), static_cast<UINT32>(wtext.size()), format, 4096.0f, 512.0f, layout.GetAddressOf());
     if (FAILED(hr) || !layout) return;
 
     struct DrawCtx {

@@ -1,0 +1,114 @@
+[widget]
+id = "script-demo"
+name = "Script Demo"
+version = "0.1.0"
+schema_version = 1
+
+[window]
+x = 840
+y = 40
+width = 272
+height = 160
+transparent = true
+click_through = false
+always_on_top = false
+resizable = false
+frame = "none"
+backdrop = "none"
+
+[render]
+refresh_ms = 250
+
+[capabilities]
+required = ["clock", "system.metrics"]
+optional = []
+
+[script]
+file = "behavior.hscript"
+
+[[element]]
+id = "card"
+type = "grad_rect"
+x = 4
+y = 4
+w = 264
+h = 152
+radius = 16
+color = [0.08, 0.13, 0.20, 0.92]
+color1 = [0.04, 0.07, 0.12, 0.96]
+
+[[element]]
+id = "border"
+type = "round_rect"
+x = 4
+y = 4
+w = 264
+h = 152
+radius = 16
+border_w = 1.5
+color = [0.0, 0.0, 0.0, 0.0]
+color1 = [0.30, 0.82, 0.96, 0.55]
+
+[[element]]
+id = "badge"
+type = "round_rect"
+x = 20
+y = 20
+w = 10
+h = 10
+radius = 5
+color = [0.32, 0.90, 0.68, 1.0]
+
+[[element]]
+id = "title"
+type = "text"
+x = 38
+y = 17
+font_size = 11.5
+color = [0.46, 0.82, 0.94, 0.95]
+text = "STUB TITLE"
+
+[[element]]
+id = "clock"
+type = "text"
+x = 20
+y = 44
+font_size = 30
+color = [0.95, 0.98, 1.0, 0.98]
+text = "STUB CLOCK"
+
+[[element]]
+id = "subtitle"
+type = "text"
+x = 20
+y = 86
+font_size = 11
+color = [0.70, 0.82, 0.92, 0.90]
+text = "STUB SUBTITLE"
+
+[[element]]
+id = "cpu_bar"
+type = "bar"
+x = 20
+y = 114
+w = 232
+h = 10
+radius = 5
+value = "cpu"
+color = [0.30, 0.82, 0.96, 0.95]
+
+[[element]]
+id = "cpu_label"
+type = "text"
+x = 20
+y = 131
+font_size = 10.5
+color = [0.58, 0.74, 0.86, 0.88]
+text = "STUB CPU"
+
+[[zone]]
+id = "toggle"
+x = 0
+y = 0
+w = 272
+h = 160

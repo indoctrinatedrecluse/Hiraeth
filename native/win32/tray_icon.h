@@ -31,6 +31,7 @@ private:
     HWND hwnd_ = nullptr;
     std::deque<PendingEvent>* queue_ = nullptr;
     bool active_ = false;
+    ULONGLONG last_click_tick_ = 0;
 };
 
 }  // namespace wde

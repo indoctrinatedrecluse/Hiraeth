@@ -89,6 +89,7 @@ struct SwapChainTarget {
     float clear_color[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
     std::vector<GpuInstance> pending_instances;
     std::vector<DrawBatch> pending_batches;
+    std::vector<uint8_t> last_scene;  // last successfully decoded scene bytes for no-op skipping
     bool dirty = true;
 
     // Stats.
@@ -135,7 +136,7 @@ private:
     bool create_pipelines(std::string& err_out);
     bool create_atlas_gpu_resources(std::string& err_out);
     bool create_gpu_texture_for_entry(TextureEntry& entry, std::string& err_out);
-    void record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_rows);
+    void record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_start_row, uint32_t& out_rows);
     bool create_target_rtvs(SwapChainTarget* target, std::string& err_out);
     void release_target_rtvs(SwapChainTarget* target);
     void wait_for_fence(uint64_t value);

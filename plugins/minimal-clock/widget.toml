@@ -2,6 +2,7 @@
 id = "minimal-clock"
 name = "Minimal Clock"
 version = "0.1.0"
+schema_version = 1
 
 [window]
 x = 560

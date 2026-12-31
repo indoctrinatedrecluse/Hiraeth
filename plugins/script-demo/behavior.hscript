@@ -1,0 +1,43 @@
+let active = true
+let clicks = 0
+
+fn on_load() {
+  set_text("title", "SCRIPT DEMO  •  ACTIVE")
+  set_text("subtitle", "Click card to toggle  •  clicks: 0")
+  set_text("cpu_label", "CPU 0%  •  live hscript")
+}
+
+fn on_tick(now) {
+  set_text("clock", get("time"))
+  let cpu = round(get("cpu"))
+  set_text("cpu_label", "CPU " + str(cpu) + "%  •  live hscript")
+  if active {
+    set_value("cpu_bar", get("cpu"))
+    set_color("cpu_bar", 0.30, 0.82, 0.96, 0.95)
+  } else {
+    set_value("cpu_bar", 25)
+    set_color("cpu_bar", 0.95, 0.65, 0.30, 0.95)
+  }
+}
+
+fn on_click(zone, x, y) {
+  if zone == "toggle" {
+    clicks = clicks + 1
+    active = !active
+    if active {
+      set_text("title", "SCRIPT DEMO  •  ACTIVE")
+      set_text("subtitle", "Toggled ON  •  clicks: " + str(clicks))
+      set_color("border", 0.30, 0.82, 0.96, 0.55)
+      set_color("badge", 0.32, 0.90, 0.68, 1.0)
+      set_color("card", 0.08, 0.13, 0.20, 0.92)
+      set_color1("card", 0.04, 0.07, 0.12, 0.96)
+    } else {
+      set_text("title", "SCRIPT DEMO  •  PAUSED")
+      set_text("subtitle", "Toggled OFF  •  clicks: " + str(clicks))
+      set_color("border", 0.95, 0.65, 0.30, 0.65)
+      set_color("badge", 0.95, 0.65, 0.30, 1.0)
+      set_color("card", 0.16, 0.12, 0.09, 0.92)
+      set_color1("card", 0.09, 0.06, 0.04, 0.96)
+    }
+  }
+}

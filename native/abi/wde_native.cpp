@@ -10,6 +10,7 @@
 #include "../providers/sys_metrics.h"
 #include "../registry/state_store.h"
 #include "../ui/manager_panel.h"
+#include "../ui/widget_docs.h"
 #include "../win32/tray_icon.h"
 #include "../win32/window_manager.h"
 
@@ -39,6 +40,26 @@ bool copy_utf8_out(const std::string& src, uint8_t* buf, uint32_t cap, uint32_t*
     return true;
 }
 
+std::string encode_utf8_codepoint(uint32_t cp) {
+    if (cp == 0u || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return {};
+    if (cp <= 0x7Fu) return std::string(1, static_cast<char>(cp));
+    std::string out;
+    if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+    return out;
+}
+
 }  // namespace
 
 struct WidgetHost {
@@ -57,10 +78,15 @@ struct WidgetHost {
     WidgetWindow* manager_win = nullptr;
     WidgetRenderer* manager_ren = nullptr;
     bool manager_visible = false;
+    int32_t manager_filter = wde::kManagerFilterAll;
+    std::string manager_docs_query;
+    int32_t manager_docs_section = 0;
+    int32_t manager_docs_scroll = 0;
     std::vector<WidgetWindow*> windows;
     std::vector<wde::NativeWindow*> snap_windows;
     bool snap_enabled = true;
     std::vector<wde::SwapChainTarget*> targets;
+    bool device_lost_notified = false;
 };
 
 struct WidgetWindow {
@@ -142,6 +168,55 @@ bool check_ui_thread(WidgetHost* host) {
     return true;
 }
 
+std::vector<size_t> manager_visible_registry_indices(const WidgetHost* host) {
+    std::vector<size_t> out;
+    if (!host || host->manager_filter == wde::kManagerFilterIssues ||
+        host->manager_filter == wde::kManagerFilterDocs) {
+        return out;
+    }
+    for (size_t i = 0; i < host->registry.size(); ++i) {
+        const auto& e = host->registry[i];
+        if (host->manager_filter == wde::kManagerFilterPlugins && !e.is_plugin) continue;
+        if (host->manager_filter == wde::kManagerFilterBuiltin && e.is_plugin) continue;
+        out.push_back(i);
+    }
+    return out;
+}
+
+wde::PluginSceneData gather_plugin_scene_data(const wde::PluginManifest* pm, WidgetRenderer* ren) {
+    wde::PluginSceneData data{};
+    if (!pm) return data;
+    const uint32_t granted = pm->granted_caps;
+    int32_t ms = 0;
+    if ((granted & wde::kCapClock) != 0u) {
+        wde::sys_get_local_time(data.year, data.month, data.day, data.hour, data.minute, data.second, ms);
+        data.dark_mode = wde::sys_is_dark_mode();
+    }
+    if ((granted & wde::kCapSystemMetrics) != 0u) {
+        wde::sys_get_metrics(data.cpu_pct, data.ram_pct, data.ram_used_mb, data.ram_total_mb);
+        wde::sys_get_network_kbps(data.net_down_kbps, data.net_up_kbps);
+    }
+    if ((granted & wde::kCapBattery) != 0u) {
+        wde::sys_get_battery(data.battery_pct, data.battery_charging, data.has_battery);
+    }
+    if (ren && ren->window) {
+        data.frame_w = ren->window->win.logical_width;
+        data.frame_h = ren->window->win.logical_height;
+    }
+    return data;
+}
+
+void apply_plugin_zones(WidgetWindow* pw, const wde::PluginManifest& pm) {
+    if (!pw) return;
+    wde_window_clear_hit_zones(pw);
+    for (size_t i = 0; i < pm.zones.size() && i < wde::kMaxZonesPerPlugin; ++i) {
+        const auto& z = pm.zones[i];
+        if (z.id.empty() || z.w <= 0 || z.h <= 0) continue;
+        wde_window_add_hit_zone(pw, wde::kPluginZoneIdBase + static_cast<int32_t>(i),
+                                z.x, z.y, z.w, z.h, WDE_ZONE_BUTTON);
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -201,6 +276,9 @@ WDE_API uint32_t WDE_CALL wde_host_query_caps(WidgetHost* host) {
 WDE_API int32_t WDE_CALL wde_host_pump_messages(WidgetHost* host) {
     if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
     wde::pump_win32_messages(&host->events);
+    for (auto* w : host->windows) {
+        if (w != nullptr) wde::update_click_through_state(&w->win);
+    }
     return WDE_OK;
 }
 
@@ -399,6 +477,7 @@ WDE_API int32_t WDE_CALL wde_window_get_mode(WidgetWindow* win) {
 
 WDE_API int32_t WDE_CALL wde_window_set_opacity(WidgetWindow* win, double alpha) {
     if (win == nullptr || win->host == nullptr) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(win->host)) return WDE_ERR_WRONG_THREAD;
     const float clamped = std::clamp(static_cast<float>(alpha), 0.0f, 1.0f);
     win->win.opacity = clamped;
     if (win->attached_renderer != nullptr && win->host->backend) {
@@ -550,6 +629,7 @@ WDE_API int32_t WDE_CALL wde_renderer_attach(WidgetHost* host, WidgetWindow* win
         set_error(host, "wde_renderer_attach: invalid host/window handle");
         return WDE_ERR_INVALID_ARG;
     }
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
     try {
         auto ren = std::make_unique<WidgetRenderer>();
         ren->host = host;
@@ -574,6 +654,7 @@ WDE_API int32_t WDE_CALL wde_renderer_attach(WidgetHost* host, WidgetWindow* win
 
 WDE_API int32_t WDE_CALL wde_renderer_resize(WidgetRenderer* ren, uint32_t phys_w, uint32_t phys_h, double dpi_scale) {
     if (ren == nullptr || ren->host == nullptr || !ren->host->backend) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(ren->host)) return WDE_ERR_WRONG_THREAD;
     std::string err;
     if (!ren->host->backend->resize_target(&ren->target, phys_w, phys_h, static_cast<float>(dpi_scale), err)) {
         set_error(ren->host, err);
@@ -590,10 +671,16 @@ WDE_API int32_t WDE_CALL wde_renderer_upload_texture_rgba8(
     const uint8_t* rgba_pixels,
     uint32_t byte_len) {
     if (host == nullptr || !host->backend) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
     std::string err;
     if (!host->backend->upload_texture_rgba8(tex_id, width, height, rgba_pixels, byte_len, err)) {
         set_error(host, err);
+        if (host->backend->is_device_lost()) return WDE_ERR_DEVICE_LOST;
         return WDE_ERR_INVALID_ARG;
+    }
+    // A texture replace changes visible output even when the scene bytes are unchanged.
+    for (auto* t : host->targets) {
+        if (t != nullptr) t->dirty = true;
     }
     return WDE_OK;
 }
@@ -620,7 +707,8 @@ WDE_API int32_t WDE_CALL wde_renderer_present(WidgetRenderer* ren, uint32_t sync
     const int32_t rc = ren->host->backend->present_target(&ren->target, sync_interval, err);
     if (rc < 0) {
         set_error(ren->host, err);
-        if (rc == WDE_ERR_DEVICE_LOST) {
+        if (rc == WDE_ERR_DEVICE_LOST && !ren->host->device_lost_notified) {
+            ren->host->device_lost_notified = true;
             wde::PendingEvent ev{};
             ev.kind = WDE_EVENT_DEVICE_LOST;
             ev.window_id = ren->window ? ren->window->win.id : 0u;
@@ -661,6 +749,7 @@ WDE_API int32_t WDE_CALL wde_renderer_get_ext_stats(
 WDE_API int32_t WDE_CALL wde_renderer_simulate_device_loss(WidgetHost* host) {
     if (!check_ui_thread(host) || !host->backend) return WDE_ERR_WRONG_THREAD;
     host->backend->mark_device_lost();
+    host->device_lost_notified = true;
     wde::PendingEvent ev{};
     ev.kind = WDE_EVENT_DEVICE_LOST;
     host->events.push_back(ev);
@@ -673,6 +762,10 @@ WDE_API int32_t WDE_CALL wde_renderer_recover_device(WidgetHost* host) {
     if (!host->backend->recover_all_targets(host->adapter_flags, host->targets, err)) {
         set_error(host, err);
         return WDE_ERR_D3D12;
+    }
+    host->device_lost_notified = false;
+    for (int32_t i = 0; i < host->plugins.count(); ++i) {
+        if (auto* pm = host->plugins.get(i)) pm->last_render_ms = 0;
     }
     clear_error(host);
     return WDE_OK;
@@ -982,6 +1075,7 @@ WDE_API int32_t WDE_CALL wde_plugin_get_layout(WidgetHost* host, int32_t index, 
     if (x) *x = p->x; if (y) *y = p->y; if (w) *w = p->width; if (h) *h = p->height;
     if (flags) {
         uint32_t f = WDE_WIN_DRAGGABLE;
+        if (p->resizable) f |= WDE_WIN_RESIZABLE;
         if (p->transparent) f |= WDE_WIN_TRANSPARENT;
         if (p->click_through) f |= WDE_WIN_CLICK_THROUGH;
         if (p->always_on_top) f |= WDE_WIN_ALWAYS_ON_TOP;
@@ -997,6 +1091,46 @@ WDE_API int32_t WDE_CALL wde_plugin_get_denied_count(WidgetHost* host, int32_t i
     return p ? static_cast<int32_t>(p->denied_attempts) : 0;
 }
 
+WDE_API int32_t WDE_CALL wde_plugin_get_version_utf8(WidgetHost* host, int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    const auto* p = host->plugins.get(index);
+    if (!p) return WDE_ERR_INVALID_ARG;
+    copy_utf8_out(p->version, buf, cap, out_len);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_get_element_count(WidgetHost* host, int32_t index) {
+    if (host == nullptr) return 0;
+    const auto* p = host->plugins.get(index);
+    return p ? static_cast<int32_t>(p->elements.size()) : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_get_warning_count(WidgetHost* host, int32_t index) {
+    if (host == nullptr) return 0;
+    const auto* p = host->plugins.get(index);
+    return p ? static_cast<int32_t>(p->warning_count) : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_plugins_issue_count(WidgetHost* host) {
+    return (host != nullptr) ? host->plugins.issue_count() : 0;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_get_issue_name_utf8(WidgetHost* host, int32_t issue_index, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    const auto* issue = host->plugins.issue(issue_index);
+    if (!issue) return WDE_ERR_INVALID_ARG;
+    copy_utf8_out(issue->dir_name, buf, cap, out_len);
+    return WDE_OK;
+}
+
+WDE_API int32_t WDE_CALL wde_plugin_get_issue_summary_utf8(WidgetHost* host, int32_t issue_index, uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+    if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    const auto* issue = host->plugins.issue(issue_index);
+    if (!issue) return WDE_ERR_INVALID_ARG;
+    copy_utf8_out(issue->summary, buf, cap, out_len);
+    return WDE_OK;
+}
+
 WDE_API int32_t WDE_CALL wde_plugin_set_enabled(WidgetHost* host, int32_t index, int32_t enabled) {
     if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
     return host->plugins.set_enabled(index, enabled != 0) ? WDE_OK : WDE_ERR_INVALID_ARG;
@@ -1010,17 +1144,12 @@ WDE_API int32_t WDE_CALL wde_plugin_set_cap_grant(WidgetHost* host, int32_t inde
 WDE_API int32_t WDE_CALL wde_plugin_render(WidgetHost* host, int32_t index, WidgetRenderer* ren) {
     if (host == nullptr || ren == nullptr) return WDE_ERR_INVALID_ARG;
     try {
-        wde::PluginSceneData data{};
-        int32_t ms = 0;
-        wde::sys_get_local_time(data.year, data.month, data.day, data.hour, data.minute, data.second, ms);
-        wde::sys_get_metrics(data.cpu_pct, data.ram_pct, data.ram_used_mb, data.ram_total_mb);
-        wde::sys_get_battery(data.battery_pct, data.battery_charging, data.has_battery);
-        wde::sys_get_network_kbps(data.net_down_kbps, data.net_up_kbps);
-        data.dark_mode = wde::sys_is_dark_mode();
-        if (ren->window) {
-            data.frame_w = ren->window->win.logical_width;
-            data.frame_h = ren->window->win.logical_height;
+        const auto* pm = host->plugins.get(index);
+        if (pm == nullptr || !pm->enabled) {
+            set_error(host, "wde_plugin_render: plugin missing or disabled");
+            return WDE_ERR_INVALID_ARG;
         }
+        const wde::PluginSceneData data = gather_plugin_scene_data(pm, ren);
 
         std::vector<uint8_t> bytes;
         if (!host->plugins.build_scene_bytes(index, data, bytes)) {
@@ -1036,8 +1165,27 @@ WDE_API int32_t WDE_CALL wde_plugin_render(WidgetHost* host, int32_t index, Widg
 
 WDE_API int32_t WDE_CALL wde_plugin_check_hot_reload(WidgetHost* host) {
     if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    const int32_t issues_before = host->plugins.issue_count();
     int32_t n = host->plugins.check_hot_reload();
-    if (n > 0) host->log.push(wde::kLogInfo, "Hot-reloaded " + std::to_string(n) + " plugin manifest(s)");
+    if (n > 0 || host->plugins.issue_count() != issues_before) {
+        if (n > 0) host->log.push(wde::kLogInfo, "Hot-reloaded " + std::to_string(n) + " plugin manifest(s)");
+        if (n > 0) {
+            for (auto& e : host->registry) {
+                if (!e.is_plugin || e.window == nullptr || e.plugin_index < 0) continue;
+                const auto* pm = host->plugins.get(e.plugin_index);
+                if (pm == nullptr) continue;
+                uint32_t flags = WDE_WIN_DRAGGABLE | (pm->resizable ? WDE_WIN_RESIZABLE : 0u) |
+                                 (pm->transparent ? WDE_WIN_TRANSPARENT : 0u) |
+                                 (pm->click_through ? WDE_WIN_CLICK_THROUGH : 0u) |
+                                 (pm->always_on_top ? WDE_WIN_ALWAYS_ON_TOP : WDE_WIN_DESKTOP_ZORDER);
+                if (!e.enabled) flags |= WDE_WIN_HIDDEN;
+                wde::apply_window_mode(&e.window->win, flags);
+                apply_plugin_zones(e.window, *pm);
+                if (e.enabled && e.renderer) e.renderer->target.dirty = true;
+            }
+        }
+        if (host->manager_visible) wde_manager_render(host);
+    }
     return n;
 }
 
@@ -1116,16 +1264,32 @@ WDE_API void WDE_CALL wde_tray_shutdown(WidgetHost* host) {
 
 WDE_API int32_t WDE_CALL wde_state_load(WidgetHost* host, const uint8_t* path_utf8, uint32_t path_len) {
     if (host == nullptr || path_utf8 == nullptr || path_len == 0) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
     std::string p(reinterpret_cast<const char*>(path_utf8), path_len);
-    return host->state_store.load(p) ? WDE_OK : WDE_STATUS_NO_EVENT;
+    if (!host->state_store.load(p)) {
+        set_error(host, "wde_state_load: failed to read state file");
+        return WDE_ERR_WIN32;
+    }
+    return WDE_OK;
 }
 
 WDE_API int32_t WDE_CALL wde_state_save(WidgetHost* host, const uint8_t* path_utf8, uint32_t path_len) {
     if (host == nullptr) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
     save_all_registry_state(host);
+    std::string p;
     if (path_utf8 && path_len > 0) {
-        std::string p(reinterpret_cast<const char*>(path_utf8), path_len);
-        return host->state_store.save(p) ? WDE_OK : WDE_ERR_WIN32;
+        p.assign(reinterpret_cast<const char*>(path_utf8), path_len);
+    } else {
+        p = host->state_store.loaded_path();
+    }
+    if (p.empty()) {
+        set_error(host, "wde_state_save: no state path configured");
+        return WDE_ERR_INVALID_ARG;
+    }
+    if (!host->state_store.save(p)) {
+        set_error(host, "wde_state_save: failed to write state file");
+        return WDE_ERR_WIN32;
     }
     return WDE_OK;
 }
@@ -1157,18 +1321,18 @@ WDE_API int32_t WDE_CALL wde_state_set_widget(
     double opacity, uint32_t granted_caps,
     const uint8_t* monitor_utf8, uint32_t monitor_len) {
     if (!host || !id_utf8 || id_len == 0) return WDE_ERR_INVALID_ARG;
+    const std::string id(reinterpret_cast<const char*>(id_utf8), id_len);
     wde::WidgetSavedState st{};
-    st.id.assign(reinterpret_cast<const char*>(id_utf8), id_len);
+    if (const auto* prev = host->state_store.get(id)) {
+        st = *prev;
+    }
+    st.id = id;
     st.x = x; st.y = y; st.has_pos = true;
     st.enabled = (enabled != 0);
     st.flags = static_cast<uint32_t>(flags); st.has_flags = true;
     st.opacity = std::clamp(static_cast<float>(opacity), 0.1f, 1.0f);
     st.granted_caps = granted_caps; st.has_grants = true;
     if (monitor_utf8 && monitor_len > 0) st.monitor_id.assign(reinterpret_cast<const char*>(monitor_utf8), monitor_len);
-    if (const auto* prev = host->state_store.get(st.id)) {
-        st.user_flags = prev->user_flags;
-        st.has_user_flags = prev->has_user_flags;
-    }
     host->state_store.set(st);
     return WDE_OK;
 }
@@ -1264,6 +1428,9 @@ WDE_API int32_t WDE_CALL wde_registry_sync_plugins(WidgetHost* host, const uint8
 
     std::string err;
     const int32_t count = host->plugins.scan_directory(host->plugins_dir, err);
+    if (!err.empty() && count == 0) {
+        set_error(host, err);
+    }
     for (int32_t i = 0; i < count; ++i) {
         const auto* pm = host->plugins.get(i);
         if (!pm) continue;
@@ -1285,7 +1452,7 @@ WDE_API int32_t WDE_CALL wde_registry_sync_plugins(WidgetHost* host, const uint8
             enabled = saved->enabled;
             opacity = saved->opacity;
             if (saved->has_grants) {
-                host->plugins.set_capability_grant(i, saved->granted_caps, true);
+                host->plugins.set_capability_mask(i, saved->granted_caps);
             }
         }
         if (!enabled) flags |= WDE_WIN_HIDDEN;
@@ -1297,6 +1464,7 @@ WDE_API int32_t WDE_CALL wde_registry_sync_plugins(WidgetHost* host, const uint8
             continue;
         }
         wde::ensure_window_on_screen(&pw->win);
+        apply_plugin_zones(pw, *pm);
         wde_window_set_opacity(pw, opacity);
         if (pm->backdrop_mode != WDE_BACKDROP_NONE) {
             wde::apply_window_backdrop(&pw->win, pm->backdrop_mode);
@@ -1326,7 +1494,8 @@ WDE_API int32_t WDE_CALL wde_registry_sync_plugins(WidgetHost* host, const uint8
         host->registry.push_back(std::move(e));
     }
 
-    host->log.push(wde::kLogInfo, "Registry synced " + std::to_string(count) + " plugin widget(s)");
+    host->log.push(wde::kLogInfo, "Registry synced " + std::to_string(count) + " plugin widget(s), " +
+                                  std::to_string(host->plugins.issue_count()) + " issue(s)");
     if (host->manager_visible) wde_manager_render(host);
     return count;
 }
@@ -1337,11 +1506,18 @@ WDE_API int32_t WDE_CALL wde_registry_count(WidgetHost* host) {
 
 WDE_API int32_t WDE_CALL wde_registry_tick_and_render(WidgetHost* host) {
     if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    const uint64_t now_ms = static_cast<uint64_t>(wde::sys_monotonic_ms());
     int32_t rendered = 0;
     for (auto& e : host->registry) {
         if (!e.enabled || !e.is_plugin || !e.renderer) continue;
+        auto* pm = host->plugins.get(e.plugin_index);
+        if (pm && pm->last_render_ms != 0 && now_ms >= pm->last_render_ms &&
+            (now_ms - pm->last_render_ms) < pm->refresh_ms) {
+            continue;
+        }
         if (wde_plugin_render(host, e.plugin_index, e.renderer) == WDE_OK) {
             wde_renderer_present(e.renderer, 0);
+            if (pm) pm->last_render_ms = now_ms;
             rendered++;
         }
     }
@@ -1371,6 +1547,12 @@ WDE_API int32_t WDE_CALL wde_registry_handle_window_event(
     }
     if (kind == WDE_EVENT_ZONE_CLICK && host->manager_win && host->manager_win->win.id == win_id) {
         return wde_manager_handle_zone_click(host, a);
+    }
+    if (kind == WDE_EVENT_TEXT_INPUT && host->manager_win && host->manager_win->win.id == win_id) {
+        return wde_manager_handle_text_input(host, a);
+    }
+    if (kind == WDE_EVENT_WHEEL && host->manager_win && host->manager_win->win.id == win_id) {
+        return wde_manager_handle_wheel(host, a);
     }
     if (kind == WDE_EVENT_DISPLAY_CHG) {
         for (auto& e : host->registry) {
@@ -1416,6 +1598,28 @@ WDE_API int32_t WDE_CALL wde_registry_handle_window_event(
             }
             return 1;
         }
+        if (kind == WDE_EVENT_ZONE_CLICK && e.is_plugin && e.enabled && e.plugin_index >= 0) {
+            const auto* pm = host->plugins.get(e.plugin_index);
+            if (pm) {
+                const int32_t zone_idx = a - wde::kPluginZoneIdBase;
+                if (zone_idx >= 0 && static_cast<size_t>(zone_idx) < pm->zones.size()) {
+                    const std::string zone_id = pm->zones[static_cast<size_t>(zone_idx)].id;
+                    const double scale = (e.window && e.window->win.dpi_percent > 0u)
+                        ? (static_cast<double>(e.window->win.dpi_percent) / 100.0) : 1.0;
+                    const float lx = static_cast<float>(static_cast<double>(b) / scale);
+                    const float ly = static_cast<float>(static_cast<double>(c) / scale);
+                    const wde::PluginSceneData data = gather_plugin_scene_data(pm, e.renderer);
+                    host->plugins.run_click(e.plugin_index, zone_id, lx, ly, data);
+                    if (e.renderer && wde_plugin_render(host, e.plugin_index, e.renderer) == WDE_OK) {
+                        wde_renderer_present(e.renderer, 0);
+                        if (auto* mut = host->plugins.get(e.plugin_index)) {
+                            mut->last_render_ms = static_cast<uint64_t>(wde::sys_monotonic_ms());
+                        }
+                    }
+                }
+            }
+            return 1;
+        }
         if (kind == WDE_EVENT_MENU_CMD && e.is_plugin && e.plugin_index >= 0) {
             const auto* pm = host->plugins.get(e.plugin_index);
             if (pm) {
@@ -1455,9 +1659,11 @@ WDE_API int32_t WDE_CALL wde_manager_create(WidgetHost* host) {
     if (host->manager_win) return WDE_OK;
 
     const char* title = "Hiraeth Widget Manager";
-    const int32_t init_h = 50 + std::max<int32_t>(1, static_cast<int32_t>(host->registry.size())) * 44 + 54;
+    const int32_t init_h = wde::kManagerHeaderHeight + wde::kManagerFilterBarHeight +
+                           std::max<int32_t>(1, static_cast<int32_t>(host->registry.size())) * wde::kManagerRowHeight +
+                           wde::kManagerFooterHeight;
     WidgetWindow* mw = nullptr;
-    int32_t rc = wde_window_create(host, 180, 120, 540, init_h,
+    int32_t rc = wde_window_create(host, 180, 120, wde::kManagerPanelWidth, init_h,
                                    WDE_WIN_TRANSPARENT | WDE_WIN_ALWAYS_ON_TOP | WDE_WIN_HIDDEN,
                                    reinterpret_cast<const uint8_t*>(title),
                                    static_cast<uint32_t>(std::strlen(title)), &mw);
@@ -1492,23 +1698,69 @@ WDE_API int32_t WDE_CALL wde_manager_is_visible(WidgetHost* host) {
 }
 
 WDE_API int32_t WDE_CALL wde_manager_toggle(WidgetHost* host) {
-    if (!host || !host->manager_win) return WDE_ERR_INVALID_ARG;
+    if (host == nullptr || host->manager_win == nullptr) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
     return wde_manager_set_visible(host, host->manager_visible ? 0 : 1);
 }
 
 WDE_API int32_t WDE_CALL wde_manager_render(WidgetHost* host) {
     if (!host || !host->manager_win || !host->manager_ren) return WDE_ERR_INVALID_ARG;
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+
+    wde::ManagerPanelModel model;
+    model.filter = host->manager_filter;
+    model.total_widgets = static_cast<int32_t>(host->registry.size());
+    for (const auto& e : host->registry) {
+        if (e.is_plugin) model.plugin_count++;
+    }
+    model.builtin_count = model.total_widgets - model.plugin_count;
+    model.issue_count = host->plugins.issue_count();
+    model.docs_query = host->manager_docs_query;
+    model.docs_section = host->manager_docs_section;
+    model.docs_scroll = host->manager_docs_scroll;
+
+    const std::vector<size_t> visible = manager_visible_registry_indices(host);
+    std::vector<wde::ManagedWidgetEntry> entries;
+    entries.reserve(visible.size());
+    for (size_t idx : visible) {
+        if (idx < host->registry.size()) entries.push_back(host->registry[idx]);
+    }
+
     std::vector<uint8_t> bytes;
     int32_t desired_h = 200;
-    if (!wde::build_manager_panel_scene(host, host->registry, host->manager_win, bytes, desired_h)) {
+    if (!wde::build_manager_panel_scene(host, entries, host->manager_win, model, bytes, desired_h)) {
         return WDE_ERR_INTERNAL;
     }
-    if (host->manager_win->win.logical_height != desired_h || host->manager_win->win.logical_width != 540) {
-        wde::apply_window_bounds(&host->manager_win->win, host->manager_win->win.x, host->manager_win->win.y, 540, desired_h);
+    host->manager_docs_section = model.docs_section;
+    host->manager_docs_scroll = model.docs_scroll;
+    if (host->manager_win->win.logical_height != desired_h || host->manager_win->win.logical_width != wde::kManagerPanelWidth) {
+        wde::apply_window_bounds(&host->manager_win->win, host->manager_win->win.x, host->manager_win->win.y, wde::kManagerPanelWidth, desired_h);
         const double scale = static_cast<double>(host->manager_win->win.dpi_percent) / 100.0;
         wde_renderer_resize(host->manager_ren,
                             static_cast<uint32_t>(host->manager_win->win.width),
                             static_cast<uint32_t>(host->manager_win->win.height), scale);
+    }
+    // Rounded shell hit mask keeps the transparent corners/outside click-through.
+    if (desired_h > 8) {
+        const int32_t mw = wde::kManagerPanelWidth;
+        const int32_t mh = desired_h;
+        std::vector<uint8_t> mask(static_cast<size_t>(mw) * static_cast<size_t>(mh), 0u);
+        const float x0 = 4.0f, y0 = 4.0f;
+        const float x1 = static_cast<float>(mw - 4), y1 = static_cast<float>(mh - 4);
+        const float rad = 16.0f;
+        for (int32_t y = 0; y < mh; ++y) {
+            const float py = static_cast<float>(y) + 0.5f;
+            for (int32_t x = 0; x < mw; ++x) {
+                const float px = static_cast<float>(x) + 0.5f;
+                const float qx = std::clamp(px, x0 + rad, x1 - rad) - px;
+                const float qy = std::clamp(py, y0 + rad, y1 - rad) - py;
+                const bool in_inner = (px >= x0 + rad && px <= x1 - rad) || (py >= y0 + rad && py <= y1 - rad);
+                const bool inside = (px >= x0 && px <= x1 && py >= y0 && py <= y1) &&
+                                    (in_inner || (qx * qx + qy * qy) <= rad * rad);
+                if (inside) mask[static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x)] = 1u;
+            }
+        }
+        wde_window_set_hit_mask(host->manager_win, mask.data(), static_cast<uint32_t>(mw), static_cast<uint32_t>(mh));
     }
     int32_t rc = wde_renderer_submit_scene(host->manager_ren, bytes.data(), static_cast<uint32_t>(bytes.size()));
     if (rc != WDE_OK) return rc;
@@ -1520,6 +1772,18 @@ WDE_API int32_t WDE_CALL wde_manager_handle_zone_click(WidgetHost* host, int32_t
 
     if (zone_id == wde::ManagerZone::kClose) {
         wde_manager_set_visible(host, 0);
+        return WDE_OK;
+    }
+    if (zone_id >= wde::ManagerZone::kFilterAll && zone_id <= wde::ManagerZone::kFilterDocs) {
+        host->manager_filter = zone_id - wde::ManagerZone::kFilterAll;
+        wde_manager_render(host);
+        return WDE_OK;
+    }
+    if (zone_id == wde::ManagerZone::kOpenPluginsDir) {
+        if (!host->plugins_dir.empty()) {
+            wde::sys_open_shell_utf8(reinterpret_cast<const uint8_t*>(host->plugins_dir.data()),
+                                     static_cast<uint32_t>(host->plugins_dir.size()));
+        }
         return WDE_OK;
     }
     if (zone_id == wde::ManagerZone::kReloadPlugins) {
@@ -1545,13 +1809,63 @@ WDE_API int32_t WDE_CALL wde_manager_handle_zone_click(WidgetHost* host, int32_t
         wde_host_request_quit(host);
         return WDE_OK;
     }
+    if (zone_id == wde::ManagerZone::kDocsSearchField) {
+        return WDE_OK;
+    }
+    if (zone_id == wde::ManagerZone::kDocsSearchClear) {
+        host->manager_docs_query.clear();
+        host->manager_docs_section = -1;
+        host->manager_docs_scroll = 0;
+        wde_manager_render(host);
+        return WDE_OK;
+    }
+    if (zone_id == wde::ManagerZone::kDocsPrev) {
+        host->manager_docs_scroll = std::max<int32_t>(0, host->manager_docs_scroll - wde::kManagerDocsPageLines);
+        wde_manager_render(host);
+        return WDE_OK;
+    }
+    if (zone_id == wde::ManagerZone::kDocsNext) {
+        host->manager_docs_scroll += wde::kManagerDocsPageLines;
+        wde_manager_render(host);
+        return WDE_OK;
+    }
+    if (zone_id >= wde::ManagerZone::kDocsSectionBase &&
+        zone_id < wde::ManagerZone::kDocsSectionBase +
+                      wde::kManagerMaxVisibleDocRows * wde::ManagerZone::kDocsSectionStride) {
+        const int32_t rel = zone_id - wde::ManagerZone::kDocsSectionBase;
+        const int32_t row = rel / wde::ManagerZone::kDocsSectionStride;
+        const std::vector<int> matches = wde::widget_docs_search(host->manager_docs_query);
+        if (row >= 0 && row < static_cast<int32_t>(matches.size()) &&
+            (rel % wde::ManagerZone::kDocsSectionStride) == 0) {
+            host->manager_docs_section = matches[static_cast<size_t>(row)];
+            host->manager_docs_scroll = 0;
+            wde_manager_render(host);
+            return WDE_OK;
+        }
+        return WDE_ERR_INVALID_ARG;
+    }
+
+    if (zone_id >= wde::ManagerZone::kIssueRowBase &&
+        zone_id < wde::ManagerZone::kIssueRowBase + wde::kManagerMaxVisibleIssues * wde::ManagerZone::kIssueRowStride) {
+        const int32_t rel = zone_id - wde::ManagerZone::kIssueRowBase;
+        const int32_t issue_index = rel / wde::ManagerZone::kIssueRowStride;
+        const int32_t col = rel % wde::ManagerZone::kIssueRowStride;
+        const auto* issue = host->plugins.issue(issue_index);
+        if (!issue || col != wde::ManagerZone::kIssueColOpen) return WDE_ERR_INVALID_ARG;
+        if (!issue->dir_path.empty()) {
+            wde::sys_open_shell_utf8(reinterpret_cast<const uint8_t*>(issue->dir_path.data()),
+                                     static_cast<uint32_t>(issue->dir_path.size()));
+        }
+        return WDE_OK;
+    }
 
     if (zone_id >= wde::ManagerZone::kRowBase) {
         const int32_t rel = zone_id - wde::ManagerZone::kRowBase;
         const int32_t row = rel / wde::ManagerZone::kRowStride;
         const int32_t col = rel % wde::ManagerZone::kRowStride;
-        if (row >= 0 && row < static_cast<int32_t>(host->registry.size())) {
-            auto& e = host->registry[static_cast<size_t>(row)];
+        const std::vector<size_t> visible = manager_visible_registry_indices(host);
+        if (row >= 0 && row < static_cast<int32_t>(visible.size())) {
+            auto& e = host->registry[visible[static_cast<size_t>(row)]];
             if (col == wde::ManagerZone::kColEnable) {
                 apply_enabled_to_entry(host, e, !e.enabled);
             } else if (col == wde::ManagerZone::kColCT && e.window) {
@@ -1568,11 +1882,25 @@ WDE_API int32_t WDE_CALL wde_manager_handle_zone_click(WidgetHost* host, int32_t
                 wde_window_set_opacity(e.window, next);
             } else if (col == wde::ManagerZone::kColCapToggle && e.is_plugin && e.plugin_index >= 0) {
                 if (auto* pm = host->plugins.get(e.plugin_index)) {
+                    // The Manager toggle only ever grants low-risk read-only caps. High-risk
+                    // caps (network/filesystem.read/media/process) require explicit per-cap calls.
                     const uint32_t all_req = pm->required_caps | pm->optional_caps;
-                    const bool fully_granted = ((pm->granted_caps & all_req) == all_req);
-                    pm->granted_caps = fully_granted ? (all_req & (wde::kCapClock | wde::kCapSystemMetrics | wde::kCapBattery)) : all_req;
-                    if (!fully_granted) pm->denied_attempts = 0;
+                    const uint32_t safe_req = all_req & (wde::kCapClock | wde::kCapSystemMetrics | wde::kCapBattery);
+                    if (safe_req != 0u && (pm->granted_caps & safe_req) != safe_req) {
+                        pm->granted_caps |= safe_req;
+                        pm->denied_attempts = 0;
+                    } else {
+                        pm->granted_caps = 0u;
+                    }
                 }
+            } else if (col == wde::ManagerZone::kColOpenFolder && e.is_plugin && e.plugin_index >= 0) {
+                if (auto* pm = host->plugins.get(e.plugin_index)) {
+                    if (!pm->dir_path.empty()) {
+                        wde::sys_open_shell_utf8(reinterpret_cast<const uint8_t*>(pm->dir_path.data()),
+                                                 static_cast<uint32_t>(pm->dir_path.size()));
+                    }
+                }
+                return WDE_OK;
             }
             save_all_registry_state(host);
             wde_manager_render(host);
@@ -1580,6 +1908,57 @@ WDE_API int32_t WDE_CALL wde_manager_handle_zone_click(WidgetHost* host, int32_t
         }
     }
     return WDE_ERR_INVALID_ARG;
+}
+
+WDE_API int32_t WDE_CALL wde_manager_handle_text_input(WidgetHost* host, int32_t codepoint) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (!host->manager_win) return WDE_ERR_INVALID_ARG;
+    if (host->manager_filter != wde::kManagerFilterDocs) return 0;
+
+    bool changed = false;
+    if (codepoint == 8) {
+        if (!host->manager_docs_query.empty()) {
+            while (!host->manager_docs_query.empty() &&
+                   (static_cast<unsigned char>(host->manager_docs_query.back()) & 0xC0u) == 0x80u) {
+                host->manager_docs_query.pop_back();
+            }
+            if (!host->manager_docs_query.empty()) host->manager_docs_query.pop_back();
+            changed = true;
+        }
+    } else if (codepoint == 27) {
+        if (!host->manager_docs_query.empty()) {
+            host->manager_docs_query.clear();
+            host->manager_docs_section = -1;
+            host->manager_docs_scroll = 0;
+            changed = true;
+        }
+    } else if (codepoint >= 32 && codepoint != 127 && codepoint < 0x110000) {
+        const std::string encoded = encode_utf8_codepoint(static_cast<uint32_t>(codepoint));
+        if (!encoded.empty() &&
+            host->manager_docs_query.size() + encoded.size() <=
+                static_cast<size_t>(wde::kManagerDocsQueryMax)) {
+            host->manager_docs_query += encoded;
+            changed = true;
+        }
+    }
+    if (!changed) return 0;
+
+    host->manager_docs_section = -1;
+    host->manager_docs_scroll = 0;
+    if (host->manager_visible) wde_manager_render(host);
+    return 1;
+}
+
+WDE_API int32_t WDE_CALL wde_manager_handle_wheel(WidgetHost* host, int32_t delta) {
+    if (!check_ui_thread(host)) return WDE_ERR_WRONG_THREAD;
+    if (!host->manager_win) return WDE_ERR_INVALID_ARG;
+    if (host->manager_filter != wde::kManagerFilterDocs || delta == 0) return 0;
+
+    const int32_t before = host->manager_docs_scroll;
+    host->manager_docs_scroll = std::max<int32_t>(0, before + (delta > 0 ? -3 : 3));
+    if (host->manager_docs_scroll == before) return 0;
+    if (host->manager_visible) wde_manager_render(host);
+    return (host->manager_docs_scroll != before) ? 1 : 0;
 }
 
 WDE_API void WDE_CALL wde_manager_destroy(WidgetHost* host) {

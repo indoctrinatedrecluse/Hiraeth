@@ -44,6 +44,8 @@ struct VSOut {
     float2 px     : TEXCOORD0;
     float2 uv     : TEXCOORD1;
     nointerpolation uint inst_id : TEXCOORD2;
+    nointerpolation float xf_ang : TEXCOORD3;
+    nointerpolation float2 xf_org : TEXCOORD4;
 };
 
 VSOut VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
@@ -77,6 +79,14 @@ VSOut VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     }
 
     float2 px = lerp(min_p, max_p, c);
+    float ang = asfloat(inst.pad.x);
+    float2 org = float2(asfloat(inst.pad.y), asfloat(inst.pad.z));
+    if (ang != 0.0) {
+        float cs = cos(ang);
+        float sn = sin(ang);
+        float2 r = px - org;
+        px = org + float2(r.x * cs - r.y * sn, r.x * sn + r.y * cs);
+    }
     float2 ndc = float2(
         (px.x / max(g_viewport.x, 1.0)) * 2.0 - 1.0,
         1.0 - (px.y / max(g_viewport.y, 1.0)) * 2.0
@@ -87,6 +97,8 @@ VSOut VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     o.px = px;
     o.uv = uv;
     o.inst_id = iid;
+    o.xf_ang = ang;
+    o.xf_org = org;
     return o;
 }
 
@@ -109,6 +121,14 @@ float4 premul(float4 c) {
 float4 PSMain(VSOut inp) : SV_TARGET {
     InstanceData inst = g_instances[inp.inst_id];
 
+    float2 lp = inp.px;
+    if (inp.xf_ang != 0.0) {
+        float cs = cos(inp.xf_ang);
+        float sn = sin(inp.xf_ang);
+        float2 r = inp.px - inp.xf_org;
+        lp = inp.xf_org + float2(r.x * cs + r.y * sn, -r.x * sn + r.y * cs);
+    }
+
     if (inst.kind == 2u) {
         float cov = g_atlas.Sample(g_sampler, inp.uv);
         float a = inst.color0.a * cov;
@@ -122,7 +142,7 @@ float4 PSMain(VSOut inp) : SV_TARGET {
     }
 
     if (inst.kind == 5u) {
-        float2 rel = inp.px - inst.p0.xy;
+        float2 rel = lp - inst.p0.xy;
         float dist = length(rel);
         float ring_d = abs(dist - inst.p0.z) - (inst.p0.w * 0.5);
         float radial_cov = saturate(0.5 - ring_d);
@@ -134,8 +154,7 @@ float4 PSMain(VSOut inp) : SV_TARGET {
         float start_a = inst.p1.x;
         float sweep_a = inst.p1.y;
         float diff = ang - start_a;
-        while (diff < 0.0) diff += 6.28318530718;
-        while (diff >= 6.28318530718) diff -= 6.28318530718;
+        diff = diff - 6.28318530718 * floor(diff / 6.28318530718);
 
         if (sweep_a < 6.283 && diff > sweep_a) discard;
         float4 c = inst.color0;
@@ -144,7 +163,7 @@ float4 PSMain(VSOut inp) : SV_TARGET {
     }
 
     if (inst.kind == 3u) {
-        float d = sdSegment(inp.px, inst.p0.xy, inst.p0.zw) - (inst.p1.x * 0.5);
+        float d = sdSegment(lp, inst.p0.xy, inst.p0.zw) - (inst.p1.x * 0.5);
         float alpha = saturate(0.5 - d);
         float4 c = inst.color0;
         c.a *= alpha;
@@ -154,13 +173,13 @@ float4 PSMain(VSOut inp) : SV_TARGET {
     float2 half_size = inst.p0.zw * 0.5;
     float2 center = inst.p0.xy + half_size;
     float r = clamp(inst.p1.x, 0.0, min(half_size.x, half_size.y));
-    float d = sdRoundBox(inp.px - center, half_size, r);
+    float d = sdRoundBox(lp - center, half_size, r);
 
     float outer_cov = saturate(0.5 - d);
     if (outer_cov <= 0.001) discard;
 
     if (inst.kind == 1u) {
-        float t = saturate((inp.px.y - inst.p0.y) / max(inst.p0.w, 1.0));
+        float t = saturate((lp.y - inst.p0.y) / max(inst.p0.w, 1.0));
         float4 fill = lerp(inst.color0, inst.color1, t);
         fill.a *= outer_cov;
         return premul(fill);
@@ -313,9 +332,8 @@ bool D3D12DeviceContext::initialize(uint32_t adapter_flags, LogRing* log, std::s
     if (!force_warp) {
         for (UINT idx = 0;; ++idx) {
             Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
-            if (dxgi_factory_->EnumAdapterByGpuPreference(idx, pref, IID_PPV_ARGS(&cand)) == DXGI_ERROR_NOT_FOUND) {
-                break;
-            }
+            const HRESULT ehr = dxgi_factory_->EnumAdapterByGpuPreference(idx, pref, IID_PPV_ARGS(&cand));
+            if (FAILED(ehr) || !cand) break;
             DXGI_ADAPTER_DESC1 desc{};
             cand->GetDesc1(&desc);
             if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) continue;
@@ -568,6 +586,7 @@ bool D3D12DeviceContext::create_gpu_texture_for_entry(TextureEntry& entry, std::
     hr = device_->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &up_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&entry.upload_buf));
     if (FAILED(hr)) {
         err_out = hr_msg("CreateCommittedResource(user_tex_upload)", hr);
+        entry.gpu_tex.Reset();
         return false;
     }
 
@@ -576,6 +595,8 @@ bool D3D12DeviceContext::create_gpu_texture_for_entry(TextureEntry& entry, std::
     hr = entry.upload_buf->Map(0, &none, reinterpret_cast<void**>(&mapped));
     if (FAILED(hr)) {
         err_out = hr_msg("Map(user_tex_upload)", hr);
+        entry.upload_buf.Reset();
+        entry.gpu_tex.Reset();
         return false;
     }
     const uint32_t row_bytes = entry.width * 4u;
@@ -588,9 +609,19 @@ bool D3D12DeviceContext::create_gpu_texture_for_entry(TextureEntry& entry, std::
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmd;
     hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
-    if (FAILED(hr)) { err_out = hr_msg("CreateCommandAllocator(tex)", hr); return false; }
+    if (FAILED(hr)) {
+        err_out = hr_msg("CreateCommandAllocator(tex)", hr);
+        entry.upload_buf.Reset();
+        entry.gpu_tex.Reset();
+        return false;
+    }
     hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmd));
-    if (FAILED(hr)) { err_out = hr_msg("CreateCommandList(tex)", hr); return false; }
+    if (FAILED(hr)) {
+        err_out = hr_msg("CreateCommandList(tex)", hr);
+        entry.upload_buf.Reset();
+        entry.gpu_tex.Reset();
+        return false;
+    }
 
     auto b1 = CD3DX12_RESOURCE_BARRIER::Transition(entry.gpu_tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     cmd->ResourceBarrier(1, &b1);
@@ -688,8 +719,9 @@ bool D3D12DeviceContext::destroy_texture(uint32_t tex_id) {
     return true;
 }
 
-void D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_rows) {
+void D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_start_row, uint32_t& out_rows) {
     out_rows = 0;
+    out_start_row = 0;
     if (!atlas_.is_dirty() || !atlas_tex_ || !atlas_upload_) return;
 
     if (atlas_state_ != D3D12_RESOURCE_STATE_COMMON) {
@@ -744,7 +776,9 @@ void D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList*
     cmd->ResourceBarrier(1, &b2);
     atlas_state_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
-    atlas_.clear_dirty();
+    // Dirty rows are cleared only after Present succeeds so a failed submission
+    // re-uploads the glyph band instead of leaving stale/blank pixels.
+    out_start_row = copy_start;
     out_rows = row_count;
 }
 
@@ -759,7 +793,10 @@ void D3D12DeviceContext::wait_for_fence(uint64_t value) {
 
 void D3D12DeviceContext::drain_gpu() {
     if (!cmd_queue_ || !fence_ || fence_event_ == nullptr) return;
-    if (device_ && device_->GetDeviceRemovedReason() != S_OK) return;
+    if (device_ && device_->GetDeviceRemovedReason() != S_OK) {
+        device_lost_ = true;
+        return;
+    }
     const uint64_t v = next_fence_value_++;
     if (SUCCEEDED(cmd_queue_->Signal(fence_.Get(), v))) {
         wait_for_fence(v);
@@ -868,20 +905,26 @@ bool D3D12DeviceContext::resize_target(SwapChainTarget* target, uint32_t phys_w,
     }
 
     drain_gpu();
-    target->phys_w = nw;
-    target->phys_h = nh;
-    target->dpi_scale = ndpi;
 
     release_target_rtvs(target);
-    HRESULT hr = target->swap_chain->ResizeBuffers(kFrameCount, target->phys_w, target->phys_h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    HRESULT hr = target->swap_chain->ResizeBuffers(kFrameCount, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
     if (FAILED(hr)) {
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             device_lost_ = true;
             log_msg(kLogError, hr_msg("ResizeBuffers device removed reason", device_ ? device_->GetDeviceRemovedReason() : hr));
+        } else {
+            // ResizeBuffers failed without device loss: old buffers remain valid,
+            // so restore the RTVs and previous size instead of leaving the target broken.
+            std::string ignored;
+            create_target_rtvs(target, ignored);
         }
         err_out = hr_msg("ResizeBuffers", hr);
         return false;
     }
+    target->phys_w = nw;
+    target->phys_h = nh;
+    target->dpi_scale = ndpi;
+    target->last_scene.clear();
     if (!create_target_rtvs(target, err_out)) return false;
     for (uint32_t i = 0; i < kFrameCount; ++i) target->fence_values[i] = 0;
     target->dirty = true;
@@ -965,6 +1008,17 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
     const uint32_t cmd_count = read_u32_le(bytes + 8);
     const float s = target->dpi_scale;
 
+    bool atlas_reset = false;
+    if (atlas_.needs_reset()) {
+        atlas_.reset_cache();
+        atlas_reset = true;
+    }
+    if (!atlas_reset && target->last_scene.size() == byte_len &&
+        std::memcmp(target->last_scene.data(), bytes, byte_len) == 0) {
+        return true;
+    }
+    target->last_scene.clear();
+
     target->clear_color[0] = target->clear_color[1] = target->clear_color[2] = target->clear_color[3] = 0.0f;
     target->pending_instances.clear();
     target->pending_batches.clear();
@@ -973,13 +1027,24 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
     const D3D12_RECT full_rect{ 0, 0, static_cast<LONG>(target->phys_w), static_cast<LONG>(target->phys_h) };
     std::vector<D3D12_RECT> clip_stack{ full_rect };
     std::vector<float> opacity_stack{ target->opacity };
-    float tx = 0.0f, ty = 0.0f, sx = 1.0f, sy = 1.0f;
+    float tx = 0.0f, ty = 0.0f, sx = 1.0f, sy = 1.0f, xf_ang = 0.0f;
 
     uint32_t off = kSceneHeaderBytes;
     std::vector<GlyphQuad> glyph_quads;
 
     auto cur_opacity = [&]() -> float { return opacity_stack.back(); };
     auto cur_clip = [&]() -> const D3D12_RECT& { return clip_stack.back(); };
+    auto set_xform = [&](GpuInstance& inst) {
+        const float ox = tx * s;
+        const float oy = ty * s;
+        uint32_t ba = 0, bx = 0, by = 0;
+        std::memcpy(&ba, &xf_ang, sizeof(float));
+        std::memcpy(&bx, &ox, sizeof(float));
+        std::memcpy(&by, &oy, sizeof(float));
+        inst.pad[0] = ba;
+        inst.pad[1] = bx;
+        inst.pad[2] = by;
+    };
 
     for (uint32_t i = 0; i < cmd_count; ++i) {
         if (off + 4u > byte_len) { err_out = "Truncated scene command opcode"; return false; }
@@ -1012,6 +1077,7 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
             inst.color1[2] = read_f32_le(bytes + off + 48);
             inst.color1[3] = read_f32_le(bytes + off + 52) * cur_opacity();
             off += 56u;
+            set_xform(inst);
             append_instance(target, inst, 0u, cur_clip());
         } else if (cmd == WDE_CMD_GRADIENT_RECT) {
             if (off + 52u > byte_len) { err_out = "Truncated CMD_GRADIENT_RECT"; return false; }
@@ -1031,6 +1097,7 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
             inst.color1[2] = read_f32_le(bytes + off + 44);
             inst.color1[3] = read_f32_le(bytes + off + 48) * cur_opacity();
             off += 52u;
+            set_xform(inst);
             append_instance(target, inst, 0u, cur_clip());
         } else if (cmd == WDE_CMD_TEXT_UTF8) {
             if (off + 32u > byte_len) { err_out = "Truncated CMD_TEXT_UTF8 header"; return false; }
@@ -1054,6 +1121,7 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
                 inst.p0[0] = q.x0; inst.p0[1] = q.y0; inst.p0[2] = q.x1; inst.p0[3] = q.y1;
                 inst.p1[0] = q.u0; inst.p1[1] = q.v0; inst.p1[2] = q.u1; inst.p1[3] = q.v1;
                 inst.color0[0] = cr; inst.color0[1] = cg; inst.color0[2] = cb; inst.color0[3] = ca;
+                set_xform(inst);
                 append_instance(target, inst, 0u, cur_clip());
             }
             off += aligned;
@@ -1071,6 +1139,7 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
             inst.color0[2] = read_f32_le(bytes + off + 28);
             inst.color0[3] = read_f32_le(bytes + off + 32) * cur_opacity();
             off += 36u;
+            set_xform(inst);
             append_instance(target, inst, 0u, cur_clip());
         } else if (cmd == WDE_CMD_PUSH_CLIP) {
             if (off + 16u > byte_len) { err_out = "Truncated CMD_PUSH_CLIP"; return false; }
@@ -1111,6 +1180,7 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
                 inst.p0[0] = x; inst.p0[1] = y; inst.p0[2] = x + w; inst.p0[3] = y + h;
                 inst.p1[0] = u0; inst.p1[1] = v0; inst.p1[2] = u1; inst.p1[3] = v1;
                 inst.color0[0] = cr; inst.color0[1] = cg; inst.color0[2] = cb; inst.color0[3] = ca;
+                set_xform(inst);
                 append_instance(target, inst, it->second.slot, cur_clip());
             }
         } else if (cmd == WDE_CMD_CIRCLE_RING) {
@@ -1121,14 +1191,21 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
             inst.p0[1] = (read_f32_le(bytes + off + 4) * sy + ty) * s;
             inst.p0[2] = read_f32_le(bytes + off + 8) * std::min(sx, sy) * s;
             inst.p0[3] = read_f32_le(bytes + off + 12) * std::min(sx, sy) * s;
-            inst.p1[0] = read_f32_le(bytes + off + 16) * kDegToRad;
-            inst.p1[1] = std::clamp(read_f32_le(bytes + off + 20) * kDegToRad, 0.0f, kTwoPi);
+            float start_rad = read_f32_le(bytes + off + 16) * kDegToRad;
+            if (!std::isfinite(start_rad)) start_rad = 0.0f;
+            start_rad = std::fmod(start_rad, kTwoPi);
+            if (start_rad < 0.0f) start_rad += kTwoPi;
+            inst.p1[0] = start_rad;
+            float sweep_rad = read_f32_le(bytes + off + 20) * kDegToRad;
+            if (!std::isfinite(sweep_rad)) sweep_rad = 0.0f;
+            inst.p1[1] = std::clamp(sweep_rad, 0.0f, kTwoPi);
             inst.color0[0] = read_f32_le(bytes + off + 24);
             inst.color0[1] = read_f32_le(bytes + off + 28);
             inst.color0[2] = read_f32_le(bytes + off + 32);
             inst.color0[3] = read_f32_le(bytes + off + 36) * cur_opacity();
             off += 40u;
             if (inst.p1[1] > 0.001f) {
+                set_xform(inst);
                 append_instance(target, inst, 0u, cur_clip());
             }
         } else if (cmd == WDE_CMD_PUSH_OPACITY) {
@@ -1144,7 +1221,8 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
             ty = read_f32_le(bytes + off + 4);
             sx = std::max(0.01f, read_f32_le(bytes + off + 8));
             sy = std::max(0.01f, read_f32_le(bytes + off + 12));
-            // angle_rad reserved at off+16 for future rotated quad shader path
+            xf_ang = read_f32_le(bytes + off + 16);
+            if (!std::isfinite(xf_ang)) xf_ang = 0.0f;
             off += 20u;
         } else {
             err_out = "Unknown scene command opcode";
@@ -1157,26 +1235,36 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
     }
 
     target->last_clip_batches = static_cast<uint32_t>(target->pending_batches.size());
+    target->last_scene.assign(bytes, bytes + byte_len);
     target->dirty = true;
     return true;
 }
 
 int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t sync_interval, std::string& err_out) {
     if (device_lost_) { err_out = "GPU device is lost"; return WDE_ERR_DEVICE_LOST; }
+    if (target == nullptr) { err_out = "null target"; return WDE_ERR_INVALID_ARG; }
     if (!target->dirty) return WDE_OK;
+    if (!target->swap_chain || !target->cmd_list || !target->rtv_heap) {
+        err_out = "present_target: swap chain target is not initialized";
+        return WDE_ERR_D3D12;
+    }
 
     const uint32_t frame_idx = target->swap_chain->GetCurrentBackBufferIndex();
+    if (frame_idx >= kFrameCount || !target->back_buffers[frame_idx] || !target->allocators[frame_idx] ||
+        !target->cb_upload[frame_idx] || !target->inst_upload[frame_idx]) {
+        err_out = "present_target: back buffer resources unavailable";
+        return WDE_ERR_D3D12;
+    }
     wait_for_fence(target->fence_values[frame_idx]);
 
-    target->allocators[frame_idx]->Reset();
-    target->cmd_list->Reset(target->allocators[frame_idx].Get(), pso_.Get());
+    HRESULT hr = target->allocators[frame_idx]->Reset();
+    if (FAILED(hr)) { err_out = hr_msg("CommandAllocator::Reset", hr); return WDE_ERR_D3D12; }
+    hr = target->cmd_list->Reset(target->allocators[frame_idx].Get(), pso_.Get());
+    if (FAILED(hr)) { err_out = hr_msg("CommandList::Reset", hr); return WDE_ERR_D3D12; }
 
+    uint32_t uploaded_start = 0;
     uint32_t uploaded_rows = 0;
-    record_atlas_upload_if_dirty(target->cmd_list.Get(), uploaded_rows);
-    if (uploaded_rows > 0) {
-        target->atlas_upload_count++;
-        target->last_atlas_rows = uploaded_rows;
-    }
+    record_atlas_upload_if_dirty(target->cmd_list.Get(), uploaded_start, uploaded_rows);
 
     auto to_rt = CD3DX12_RESOURCE_BARRIER::Transition(target->back_buffers[frame_idx].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     target->cmd_list->ResourceBarrier(1, &to_rt);
@@ -1204,13 +1292,15 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
         target->cmd_list->SetGraphicsRootDescriptorTable(2, srv_gpu_handle(0));
         target->cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
+        uint32_t draw_calls = 0;
         for (const auto& batch : target->pending_batches) {
             if (batch.scissor.right <= batch.scissor.left || batch.scissor.bottom <= batch.scissor.top) continue;
             target->cmd_list->RSSetScissorRects(1, &batch.scissor);
             target->cmd_list->SetGraphicsRootDescriptorTable(3, srv_gpu_handle(batch.tex_slot == 0 ? 1u : batch.tex_slot));
             target->cmd_list->DrawInstanced(4, batch.count, 0, batch.start);
+            draw_calls++;
         }
-        target->last_draw_count = inst_count;
+        target->last_draw_count = draw_calls;
     } else {
         target->last_draw_count = 0;
     }
@@ -1218,7 +1308,7 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     auto to_present = CD3DX12_RESOURCE_BARRIER::Transition(target->back_buffers[frame_idx].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     target->cmd_list->ResourceBarrier(1, &to_present);
 
-    HRESULT hr = target->cmd_list->Close();
+    hr = target->cmd_list->Close();
     if (FAILED(hr)) { err_out = hr_msg("CommandList::Close", hr); return WDE_ERR_D3D12; }
 
     ID3D12CommandList* lists[] = { target->cmd_list.Get() };
@@ -1232,8 +1322,13 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
         log_msg(kLogError, err_out);
         return WDE_ERR_DEVICE_LOST;
     }
-    if (hr == DXGI_STATUS_OCCLUDED) return WDE_STATUS_OCCLUDED;
-    if (FAILED(hr)) { err_out = hr_msg("SwapChain::Present", hr); return WDE_ERR_D3D12; }
+    if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) { err_out = hr_msg("SwapChain::Present", hr); return WDE_ERR_D3D12; }
+
+    if (uploaded_rows > 0) {
+        target->atlas_upload_count++;
+        target->last_atlas_rows = uploaded_rows;
+        atlas_.clear_dirty_range(uploaded_start, uploaded_rows);
+    }
 
     if (FAILED(dcomp_device_->Commit())) {
         log_msg(kLogWarn, "dcomp_device_->Commit() failed after Present");
@@ -1245,7 +1340,7 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
 
     target->dirty = false;
     target->present_count++;
-    return WDE_OK;
+    return (hr == DXGI_STATUS_OCCLUDED) ? WDE_STATUS_OCCLUDED : WDE_OK;
 }
 
 bool D3D12DeviceContext::recover_all_targets(uint32_t adapter_flags, const std::vector<SwapChainTarget*>& targets, std::string& err_out) {
@@ -1261,6 +1356,13 @@ bool D3D12DeviceContext::recover_all_targets(uint32_t adapter_flags, const std::
     if (!initialize(adapter_flags, log_, err_out)) return false;
     for (auto* t : targets) {
         if (!create_target(t, t->hwnd, t->phys_w, t->phys_h, t->dpi_scale, err_out)) return false;
+        // The recreated atlas is empty; drop stale glyph quads so a present before
+        // the next scene resubmission draws a clean frame instead of garbage UVs.
+        t->pending_instances.clear();
+        t->pending_batches.clear();
+        t->last_scene.clear();
+        t->last_draw_count = 0;
+        t->last_clip_batches = 0;
         t->dirty = true;
     }
     log_msg(kLogInfo, "D3D12 device recovery completed successfully");

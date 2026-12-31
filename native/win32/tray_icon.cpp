@@ -42,6 +42,13 @@ LRESULT CALLBACK TrayIcon::tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     if (self != nullptr && msg == kTrayMsgCallback) {
         const UINT ev = LOWORD(lParam);
         if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
+            // Shell delivers LButtonUp + LButtonDblClk for one double-click gesture.
+            const ULONGLONG now = GetTickCount64();
+            if (self->last_click_tick_ != 0 && (now - self->last_click_tick_) < 400) {
+                self->last_click_tick_ = now;
+                return 0;
+            }
+            self->last_click_tick_ = now;
             if (self->queue_ != nullptr) {
                 PendingEvent pe{};
                 pe.kind = WDE_EVENT_TRAY_CLICK;

@@ -94,7 +94,7 @@ fn render_clock_widget(
         0.09, 0.15, 0.22, 0.72,
         1.5, 0.32, 0.68, 0.82, 0.35);
     let sec_sweep: f64 = (second as f64) * 6.0;
-    if sec_sweep > 0.5 {
+    if sec_sweep > 0.5 && show_seconds {
         let _ = scene_circle_ring(scene, cx, cy, 47.0, 2.5, 0.0, sec_sweep, 0.22, 0.78, 0.89, 0.90);
     }
 

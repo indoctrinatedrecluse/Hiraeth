@@ -2,9 +2,10 @@
 #include "../abi/renderer_api.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -19,82 +20,6 @@ std::string trim(const std::string& s) {
     size_t b = s.size();
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
     return s.substr(a, b - a);
-}
-
-std::string strip_comment(const std::string& line) {
-    bool in_quote = false;
-    for (size_t i = 0; i < line.size(); ++i) {
-        if (line[i] == '"') in_quote = !in_quote;
-        else if (line[i] == '#' && !in_quote) return line.substr(0, i);
-    }
-    return line;
-}
-
-std::string unquote(const std::string& s) {
-    std::string t = trim(s);
-    if (t.size() >= 2 && t.front() == '"' && t.back() == '"') {
-        return t.substr(1, t.size() - 2);
-    }
-    return t;
-}
-
-bool parse_bool(const std::string& s, bool fallback) {
-    std::string t = trim(s);
-    if (t == "true") return true;
-    if (t == "false") return false;
-    return fallback;
-}
-
-float parse_float(const std::string& s, float fallback) {
-    char* end = nullptr;
-    float v = std::strtof(s.c_str(), &end);
-    return (end != s.c_str()) ? v : fallback;
-}
-
-int32_t parse_int(const std::string& s, int32_t fallback) {
-    char* end = nullptr;
-    long v = std::strtol(s.c_str(), &end, 10);
-    return (end != s.c_str()) ? static_cast<int32_t>(v) : fallback;
-}
-
-std::vector<std::string> parse_string_array(const std::string& s) {
-    std::vector<std::string> out;
-    std::string t = trim(s);
-    if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
-        t = t.substr(1, t.size() - 2);
-    }
-    std::string cur;
-    bool in_q = false;
-    for (char c : t) {
-        if (c == '"') {
-            in_q = !in_q;
-            if (!in_q && !cur.empty()) {
-                out.push_back(cur);
-                cur.clear();
-            }
-        } else if (in_q) {
-            cur.push_back(c);
-        }
-    }
-    return out;
-}
-
-bool parse_rgba(const std::string& s, float& r, float& g, float& b, float& a) {
-    std::string t = trim(s);
-    if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
-        t = t.substr(1, t.size() - 2);
-    }
-    std::stringstream ss(t);
-    std::string part;
-    float vals[4]{ r, g, b, a };
-    int idx = 0;
-    while (std::getline(ss, part, ',') && idx < 4) {
-        vals[idx] = parse_float(trim(part), vals[idx]);
-        ++idx;
-    }
-    if (idx < 3) return false;
-    r = vals[0]; g = vals[1]; b = vals[2]; a = vals[3];
-    return true;
 }
 
 void write_u32_at(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
@@ -134,14 +59,24 @@ std::string wide_to_utf8(const std::wstring& s) {
     return out;
 }
 
-bool get_file_write_time(const std::string& path_utf8, FILETIME& out_ft) {
+bool get_file_write_time(const std::string& path_utf8, uint64_t& out) {
     std::wstring wp = utf8_to_wide(path_utf8);
     WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(wp.c_str(), GetFileExInfoStandard, &data)) {
-        return false;
-    }
-    out_ft = data.ftLastWriteTime;
+    if (!GetFileAttributesExW(wp.c_str(), GetFileExInfoStandard, &data)) return false;
+    out = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+          static_cast<uint64_t>(data.ftLastWriteTime.dwLowDateTime);
     return true;
+}
+
+bool file_exists_utf8(const std::string& path_utf8) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(utf8_to_wide(path_utf8).c_str(), GetFileExInfoStandard, &data)) return false;
+    return (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::string dir_name_from_path(const std::string& path) {
+    const size_t slash = path.find_last_of("\\/");
+    return (slash != std::string::npos) ? path.substr(slash + 1) : path;
 }
 
 std::string pad2(int32_t v) {
@@ -150,126 +85,62 @@ std::string pad2(int32_t v) {
     return b;
 }
 
+void note_denied(PluginManifest& plugin) {
+    constexpr uint32_t kMaxDeniedCount = 999999u;
+    if (plugin.denied_attempts < kMaxDeniedCount) plugin.denied_attempts++;
+}
+
+std::filesystem::path fs_path_from_utf8(const std::string& s) {
+    std::u8string u8(reinterpret_cast<const char8_t*>(s.data()), s.size());
+    return std::filesystem::path(u8);
+}
+
+bool read_script_file(const std::string& path_utf8, std::string& out) {
+    out.clear();
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(fs_path_from_utf8(path_utf8), ec);
+    if (ec || sz > kMaxScriptBytes) return false;
+    std::ifstream f(fs_path_from_utf8(path_utf8), std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    out = ss.str();
+    return out.size() <= kMaxScriptBytes;
+}
+
+BehaviorData to_behavior_data(const PluginSceneData& d) {
+    BehaviorData b;
+    b.year = d.year; b.month = d.month; b.day = d.day;
+    b.hour = d.hour; b.minute = d.minute; b.second = d.second;
+    b.cpu_pct = d.cpu_pct; b.ram_pct = d.ram_pct;
+    b.ram_used_mb = d.ram_used_mb; b.ram_total_mb = d.ram_total_mb;
+    b.battery_pct = d.battery_pct; b.battery_charging = d.battery_charging; b.has_battery = d.has_battery;
+    b.net_down_kbps = d.net_down_kbps; b.net_up_kbps = d.net_up_kbps;
+    b.dark_mode = d.dark_mode;
+    b.frame_w = d.frame_w; b.frame_h = d.frame_h;
+    return b;
+}
+
 }  // namespace
 
 uint32_t PluginManager::parse_cap_name(const std::string& name) {
-    if (name == "clock")           return kCapClock;
-    if (name == "system.metrics")  return kCapSystemMetrics;
-    if (name == "filesystem.read") return kCapFilesystemRead;
-    if (name == "network")         return kCapNetwork;
-    if (name == "media")           return kCapMedia;
-    if (name == "process")         return kCapProcess;
-    if (name == "battery")         return kCapBattery;
-    return kCapNone;
+    return parse_capability_name(name);
 }
 
-bool PluginManager::load_manifest_file(const std::string& path, PluginManifest& out, uint32_t preserve_grants, bool has_preserve) {
-    std::ifstream in(utf8_to_wide(path).c_str());
-    if (!in.is_open()) return false;
-
+bool PluginManager::load_manifest_file(const std::string& path, PluginManifest& out, uint32_t preserve_grants, bool has_preserve, ManifestValidationResult* diag_out) {
     PluginManifest m{};
+    ManifestValidationResult diag;
+    const bool ok = validate_manifest_file_utf8(path, m, diag);
+    if (diag_out) *diag_out = diag;
+    if (!ok) return false;
+
+    uint64_t ft = 0;
+    if (get_file_write_time(path, ft)) m.last_write_time = ft;
     m.manifest_path = path;
-    const size_t slash = path.find_last_of("\\/");
-    m.dir_path = (slash != std::string::npos) ? path.substr(0, slash) : ".";
-    get_file_write_time(path, m.last_write_time);
-
-    std::string section;
-    PluginElement* cur_elem = nullptr;
-    std::string line;
-
-    while (std::getline(in, line)) {
-        std::string clean = trim(strip_comment(line));
-        if (clean.empty()) continue;
-
-        if (clean.front() == '[' && clean.back() == ']') {
-            if (clean == "[[element]]") {
-                if (m.elements.size() < kMaxElementsPerPlugin) {
-                    m.elements.emplace_back();
-                    cur_elem = &m.elements.back();
-                } else {
-                    cur_elem = nullptr;
-                }
-                section = "element";
-            } else {
-                section = trim(clean.substr(1, clean.size() - 2));
-                cur_elem = nullptr;
-            }
-            continue;
-        }
-
-        const size_t eq = clean.find('=');
-        if (eq == std::string::npos) continue;
-        const std::string key = trim(clean.substr(0, eq));
-        const std::string val = trim(clean.substr(eq + 1));
-
-        if (section == "widget") {
-            if (key == "id") m.id = unquote(val);
-            else if (key == "name") m.name = unquote(val);
-            else if (key == "version") m.version = unquote(val);
-            else if (key == "schema_version") m.schema_version = static_cast<uint32_t>(std::max(1, parse_int(val, 1)));
-        } else if (section == "window") {
-            if (key == "x") m.x = parse_int(val, m.x);
-            else if (key == "y") m.y = parse_int(val, m.y);
-            else if (key == "width") m.width = std::clamp(parse_int(val, m.width), 64, 1600);
-            else if (key == "height") m.height = std::clamp(parse_int(val, m.height), 48, 1200);
-            else if (key == "transparent") m.transparent = parse_bool(val, m.transparent);
-            else if (key == "click_through") m.click_through = parse_bool(val, m.click_through);
-            else if (key == "always_on_top") m.always_on_top = parse_bool(val, m.always_on_top);
-            else if (key == "resizable") m.resizable = parse_bool(val, m.resizable);
-            else if (key == "frame") m.frame_style = unquote(val);
-            else if (key == "backdrop") {
-                std::string bm = unquote(val);
-                if (bm == "acrylic") m.backdrop_mode = 1;
-                else if (bm == "mica") m.backdrop_mode = 2;
-                else m.backdrop_mode = 0;
-            }
-        } else if (section == "render") {
-            if (key == "refresh_ms") m.refresh_ms = std::max<uint32_t>(kMinRefreshMs, static_cast<uint32_t>(parse_int(val, 1000)));
-        } else if (section == "capabilities") {
-            if (key == "required") {
-                for (const auto& c : parse_string_array(val)) m.required_caps |= parse_cap_name(c);
-            } else if (key == "optional") {
-                for (const auto& c : parse_string_array(val)) m.optional_caps |= parse_cap_name(c);
-            }
-        } else if (section == "element" && cur_elem != nullptr) {
-            if (key == "type") {
-                std::string t = unquote(val);
-                if (t == "round_rect") cur_elem->kind = ElementKind::RoundRect;
-                else if (t == "grad_rect") cur_elem->kind = ElementKind::GradRect;
-                else if (t == "text") cur_elem->kind = ElementKind::Text;
-                else if (t == "bar") cur_elem->kind = ElementKind::Bar;
-                else if (t == "line") cur_elem->kind = ElementKind::Line;
-                else if (t == "ring") cur_elem->kind = ElementKind::Ring;
-            } else if (key == "x") cur_elem->x = parse_float(val, cur_elem->x);
-            else if (key == "y") cur_elem->y = parse_float(val, cur_elem->y);
-            else if (key == "w") cur_elem->w = parse_float(val, cur_elem->w);
-            else if (key == "h") cur_elem->h = parse_float(val, cur_elem->h);
-            else if (key == "x1") cur_elem->x1 = parse_float(val, cur_elem->x1);
-            else if (key == "y1") cur_elem->y1 = parse_float(val, cur_elem->y1);
-            else if (key == "thickness") cur_elem->thickness = parse_float(val, cur_elem->thickness);
-            else if (key == "start_deg") cur_elem->start_deg = parse_float(val, cur_elem->start_deg);
-            else if (key == "sweep_deg") cur_elem->sweep_deg = parse_float(val, cur_elem->sweep_deg);
-            else if (key == "radius") cur_elem->radius = parse_float(val, cur_elem->radius);
-            else if (key == "border_w") cur_elem->border_w = parse_float(val, cur_elem->border_w);
-            else if (key == "font_size") cur_elem->font_size = std::clamp(parse_float(val, 13.0f), 6.0f, 96.0f);
-            else if (key == "opacity") cur_elem->opacity = std::clamp(parse_float(val, 1.0f), 0.0f, 1.0f);
-            else if (key == "clip") {
-                float cx = 0, cy = 0, cw = 0, ch = 0;
-                if (parse_rgba(val, cx, cy, cw, ch)) {
-                    cur_elem->has_clip = true;
-                    cur_elem->clip_x = cx; cur_elem->clip_y = cy; cur_elem->clip_w = cw; cur_elem->clip_h = ch;
-                }
-            }
-            else if (key == "color") parse_rgba(val, cur_elem->r, cur_elem->g, cur_elem->b, cur_elem->a);
-            else if (key == "color1") parse_rgba(val, cur_elem->r1, cur_elem->g1, cur_elem->b1, cur_elem->a1);
-            else if (key == "text") cur_elem->text = unquote(val);
-            else if (key == "value") cur_elem->value_key = unquote(val);
-        }
+    if (m.dir_path.empty()) {
+        const size_t slash = path.find_last_of("\\/");
+        m.dir_path = (slash != std::string::npos) ? path.substr(0, slash) : ".";
     }
-
-    if (m.id.empty()) return false;
-    if (m.name.empty()) m.name = m.id;
-
     if (has_preserve) {
         m.granted_caps = preserve_grants;
     } else {
@@ -281,9 +152,37 @@ bool PluginManager::load_manifest_file(const std::string& path, PluginManifest& 
     return true;
 }
 
+void PluginManager::record_issue(const std::string& dir_path, const std::string& manifest_path, const ManifestValidationResult& diag) {
+    PluginIssue issue;
+    issue.dir_path = dir_path;
+    issue.manifest_path = manifest_path;
+    issue.dir_name = dir_name_from_path(dir_path);
+    issue.summary = first_manifest_error(diag);
+    issue.error_count = diag.error_count();
+    issue.warning_count = diag.warning_count();
+    if (!diag.ok && issue.error_count == 0) issue.error_count = 1;
+    issue.diagnostics = diag.diagnostics;
+    for (auto& existing : issues_) {
+        if (existing.manifest_path == manifest_path) {
+            existing = std::move(issue);
+            return;
+        }
+    }
+    if (issues_.size() < kMaxDiagnostics) issues_.push_back(std::move(issue));
+}
+
+void PluginManager::clear_issue_for_manifest(const std::string& manifest_path) {
+    issues_.erase(std::remove_if(issues_.begin(), issues_.end(), [&](const PluginIssue& i) {
+        return i.manifest_path == manifest_path;
+    }), issues_.end());
+}
+
 int32_t PluginManager::scan_directory(const std::string& dir_utf8, std::string& err_out) {
     last_scan_dir_ = dir_utf8;
+    std::vector<PluginManifest> previous = std::move(plugins_);
     plugins_.clear();
+    issues_.clear();
+    behavior_.clear();
 
     std::wstring pattern = utf8_to_wide(dir_utf8) + L"\\*";
     WIN32_FIND_DATAW fd{};
@@ -292,25 +191,98 @@ int32_t PluginManager::scan_directory(const std::string& dir_utf8, std::string& 
         err_out = "Plugin directory not found: " + dir_utf8;
         return 0;
     }
-
+    std::vector<std::string> sub_dirs;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
         std::wstring dname(fd.cFileName);
         if (dname == L"." || dname == L"..") continue;
-
-        std::string sub_dir = dir_utf8 + "\\" + wide_to_utf8(dname);
-        std::string manifest_path = sub_dir + "\\widget.toml";
-        PluginManifest pm{};
-        if (load_manifest_file(manifest_path, pm, 0, false)) {
-            plugins_.push_back(std::move(pm));
-        }
+        sub_dirs.push_back(dir_utf8 + "\\" + wide_to_utf8(dname));
     } while (FindNextFileW(h, &fd));
-
     FindClose(h);
+    std::sort(sub_dirs.begin(), sub_dirs.end());
+
+    for (const auto& sub_dir : sub_dirs) {
+        std::string manifest_path = sub_dir + "\\" + kWidgetManifestFileName;
+        if (!file_exists_utf8(manifest_path)) continue;
+
+        ManifestValidationResult diag;
+        PluginManifest pm{};
+        if (load_manifest_file(manifest_path, pm, 0, false, &diag)) {
+            bool duplicate = false;
+            std::string first_dir;
+            for (const auto& existing : plugins_) {
+                if (existing.id == pm.id) {
+                    duplicate = true;
+                    first_dir = existing.dir_path;
+                    break;
+                }
+            }
+            if (duplicate) {
+                ManifestValidationResult dup_diag;
+                dup_diag.add(ManifestDiagnostic::Severity::Error, 0, "widget", "id",
+                             "duplicate widget id '" + pm.id + "' (already loaded from '" +
+                             dir_name_from_path(first_dir) + "')");
+                record_issue(sub_dir, manifest_path, dup_diag);
+                continue;
+            }
+            for (const auto& old : previous) {
+                if (old.id == pm.id) {
+                    pm.enabled = old.enabled;
+                    pm.granted_caps = old.granted_caps;
+                    pm.denied_attempts = old.denied_attempts;
+                    break;
+                }
+            }
+            plugins_.push_back(std::move(pm));
+        } else {
+            record_issue(sub_dir, manifest_path, diag);
+        }
+    }
     std::sort(plugins_.begin(), plugins_.end(), [](const PluginManifest& a, const PluginManifest& b) {
         return a.id < b.id;
     });
+    std::sort(issues_.begin(), issues_.end(), [](const PluginIssue& a, const PluginIssue& b) {
+        return a.dir_name < b.dir_name;
+    });
+    rebuild_behavior_states();
     return static_cast<int32_t>(plugins_.size());
+}
+
+PluginManager::BehaviorState* PluginManager::behavior_for(int32_t index) {
+    if (index < 0 || index >= static_cast<int32_t>(behavior_.size())) return nullptr;
+    return behavior_[static_cast<size_t>(index)].get();
+}
+
+const PluginManager::BehaviorState* PluginManager::behavior_for(int32_t index) const {
+    if (index < 0 || index >= static_cast<int32_t>(behavior_.size())) return nullptr;
+    return behavior_[static_cast<size_t>(index)].get();
+}
+
+void PluginManager::rebuild_behavior_states() {
+    behavior_.clear();
+    behavior_.resize(plugins_.size());
+    for (size_t i = 0; i < plugins_.size(); ++i) {
+        init_behavior_state(i);
+    }
+}
+
+void PluginManager::init_behavior_state(size_t idx) {
+    if (idx >= plugins_.size()) return;
+    if (behavior_.size() <= idx) behavior_.resize(idx + 1);
+    auto state = std::make_unique<BehaviorState>();
+    PluginManifest& pm = plugins_[idx];
+    if (!pm.script_file.empty()) {
+        std::string source;
+        const std::string script_path = pm.dir_path + "\\" + pm.script_file;
+        std::string compile_err;
+        if (read_script_file(script_path, source) &&
+            compile_behavior_script(source, state->program, compile_err)) {
+            state->active = true;
+            reset_behavior_context(state->context, &pm, &pm.denied_attempts);
+            run_behavior_handler(state->program, state->context, "on_load", {});
+        }
+    }
+    behavior_[idx] = std::move(state);
 }
 
 PluginManifest* PluginManager::get(int32_t index) {
@@ -323,10 +295,16 @@ const PluginManifest* PluginManager::get(int32_t index) const {
     return &plugins_[static_cast<size_t>(index)];
 }
 
+const PluginIssue* PluginManager::issue(int32_t index) const {
+    if (index < 0 || index >= static_cast<int32_t>(issues_.size())) return nullptr;
+    return &issues_[static_cast<size_t>(index)];
+}
+
 bool PluginManager::set_enabled(int32_t index, bool enabled) {
     auto* p = get(index);
     if (!p) return false;
     p->enabled = enabled;
+    if (enabled) p->last_render_ms = 0;
     return true;
 }
 
@@ -338,114 +316,138 @@ bool PluginManager::set_capability_grant(int32_t index, uint32_t cap_bit, bool g
     return true;
 }
 
+bool PluginManager::set_capability_mask(int32_t index, uint32_t mask) {
+    auto* p = get(index);
+    if (!p) return false;
+    p->granted_caps = mask;
+    return true;
+}
+
 std::string PluginManager::resolve_template(PluginManifest& plugin, const std::string& tmpl, const PluginSceneData& data) {
     std::string out;
+    out.reserve(kMaxTextLen);
+    auto append = [&out](const std::string& s) {
+        if (out.size() >= kMaxTextLen) return;
+        const size_t room = kMaxTextLen - out.size();
+        if (s.size() <= room) {
+            out += s;
+            return;
+        }
+        // Never split a multi-byte UTF-8 sequence at the byte quota.
+        size_t n = room;
+        while (n > 0 && n < s.size() && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) --n;
+        out.append(s.data(), n);
+    };
     size_t i = 0;
     while (i < tmpl.size() && out.size() < kMaxTextLen) {
         size_t open = tmpl.find("{{", i);
         if (open == std::string::npos) {
-            out += tmpl.substr(i);
+            append(tmpl.substr(i));
             break;
         }
-        out += tmpl.substr(i, open - i);
+        append(tmpl.substr(i, open - i));
         size_t close = tmpl.find("}}", open + 2);
         if (close == std::string::npos) {
-            out += tmpl.substr(open);
+            append(tmpl.substr(open));
             break;
         }
         std::string tok = trim(tmpl.substr(open + 2, close - (open + 2)));
         if (tok == "time") {
             if (plugin.granted_caps & kCapClock) {
-                out += pad2(data.hour) + ":" + pad2(data.minute) + ":" + pad2(data.second);
+                append(pad2(data.hour) + ":" + pad2(data.minute) + ":" + pad2(data.second));
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:clock]";
+                note_denied(plugin);
+                append("[denied:clock]");
             }
         } else if (tok == "date") {
             if (plugin.granted_caps & kCapClock) {
-                out += std::to_string(data.year) + "-" + pad2(data.month) + "-" + pad2(data.day);
+                append(std::to_string(data.year) + "-" + pad2(data.month) + "-" + pad2(data.day));
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:clock]";
+                note_denied(plugin);
+                append("[denied:clock]");
             }
         } else if (tok == "cpu") {
             if (plugin.granted_caps & kCapSystemMetrics) {
-                out += std::to_string(data.cpu_pct) + "%";
+                append(std::to_string(data.cpu_pct) + "%");
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:system.metrics]";
+                note_denied(plugin);
+                append("[denied:system.metrics]");
             }
         } else if (tok == "ram") {
             if (plugin.granted_caps & kCapSystemMetrics) {
-                out += std::to_string(data.ram_pct) + "%";
+                append(std::to_string(data.ram_pct) + "%");
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:system.metrics]";
+                note_denied(plugin);
+                append("[denied:system.metrics]");
             }
         } else if (tok == "ram_used") {
             if (plugin.granted_caps & kCapSystemMetrics) {
-                out += std::to_string(data.ram_used_mb) + " MB";
+                append(std::to_string(data.ram_used_mb) + " MB");
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:system.metrics]";
+                note_denied(plugin);
+                append("[denied:system.metrics]");
             }
         } else if (tok == "ram_total") {
             if (plugin.granted_caps & kCapSystemMetrics) {
-                out += std::to_string(data.ram_total_mb) + " MB";
+                append(std::to_string(data.ram_total_mb) + " MB");
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:system.metrics]";
+                note_denied(plugin);
+                append("[denied:system.metrics]");
             }
         } else if (tok == "battery") {
             if (plugin.granted_caps & kCapBattery) {
-                out += data.has_battery ? (std::to_string(data.battery_pct) + "%" + (data.battery_charging ? "+" : "")) : "AC";
+                append(data.has_battery ? (std::to_string(data.battery_pct) + "%" + (data.battery_charging ? "+" : "")) : "AC");
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:battery]";
+                note_denied(plugin);
+                append("[denied:battery]");
             }
         } else if (tok == "net_down") {
             if (plugin.granted_caps & kCapSystemMetrics) {
-                out += std::to_string(data.net_down_kbps) + " KB/s";
+                append(std::to_string(data.net_down_kbps) + " KB/s");
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:system.metrics]";
+                note_denied(plugin);
+                append("[denied:system.metrics]");
             }
         } else if (tok == "net_up") {
             if (plugin.granted_caps & kCapSystemMetrics) {
-                out += std::to_string(data.net_up_kbps) + " KB/s";
+                append(std::to_string(data.net_up_kbps) + " KB/s");
             } else {
-                plugin.denied_attempts++;
-                out += "[denied:system.metrics]";
+                note_denied(plugin);
+                append("[denied:system.metrics]");
             }
         } else if (tok == "theme") {
-            out += data.dark_mode ? "dark" : "light";
+            if (plugin.granted_caps & kCapClock) {
+                append(data.dark_mode ? "dark" : "light");
+            } else {
+                note_denied(plugin);
+                append("[denied:clock]");
+            }
         } else if (tok == "network.ip" || tok == "network.status") {
             // Network capability is never auto-granted and has no direct host proxy yet.
-            plugin.denied_attempts++;
-            out += "[denied:network]";
+            note_denied(plugin);
+            append("[denied:network]");
         } else if (tok == "process.exec") {
-            plugin.denied_attempts++;
-            out += "[denied:process]";
+            note_denied(plugin);
+            append("[denied:process]");
         } else {
-            out += "{" + tok + "}";
+            append("{{" + tok + "}}");
         }
         i = close + 2;
     }
-    if (out.size() > kMaxTextLen) out.resize(kMaxTextLen);
     return out;
 }
 
 int32_t PluginManager::resolve_metric_percent(PluginManifest& plugin, const std::string& key, const PluginSceneData& data) {
     if (key == "cpu" || key == "ram") {
         if ((plugin.granted_caps & kCapSystemMetrics) == 0u) {
-            plugin.denied_attempts++;
+            note_denied(plugin);
             return 0;
         }
         return std::clamp(key == "cpu" ? data.cpu_pct : data.ram_pct, 0, 100);
     }
     if (key == "battery") {
         if ((plugin.granted_caps & kCapBattery) == 0u) {
-            plugin.denied_attempts++;
+            note_denied(plugin);
             return 0;
         }
         return std::clamp(data.battery_pct, 0, 100);
@@ -456,6 +458,16 @@ int32_t PluginManager::resolve_metric_percent(PluginManifest& plugin, const std:
 bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data, std::vector<uint8_t>& out_bytes) {
     auto* p = get(index);
     if (!p || !p->enabled) return false;
+
+    BehaviorState* bs = behavior_for(index);
+    if (bs && bs->active) {
+        bs->context.manifest = p;
+        bs->context.denied_attempts = &p->denied_attempts;
+        bs->context.data = to_behavior_data(data);
+        bs->context.now_ms = static_cast<uint64_t>(GetTickCount64());
+        run_behavior_handler(bs->program, bs->context, "on_tick",
+                             { BehaviorValue::make_number(static_cast<double>(bs->context.now_ms)) });
+    }
 
     out_bytes.clear();
     out_bytes.resize(12, 0);
@@ -493,7 +505,50 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
         cmd_count++;
     }
 
-    for (const auto& el : p->elements) {
+    for (const auto& base_el : p->elements) {
+        if (base_el.ignored) continue;
+        PluginElement el = base_el;
+        bool has_value_override = false;
+        float value_override = 0.0f;
+        bool has_text_override = false;
+        std::string text_override;
+        if (bs && bs->active && !el.id.empty()) {
+            if (const BehaviorOverride* ov = find_behavior_override(bs->context, el.id)) {
+                if (!ov->visible) continue;
+                auto prop_num = [&](const char* key, float& dst) -> bool {
+                    auto it = ov->props.find(key);
+                    if (it == ov->props.end()) return false;
+                    dst = static_cast<float>(it->second.as_number());
+                    return true;
+                };
+                prop_num("x", el.x); prop_num("y", el.y);
+                prop_num("w", el.w); prop_num("h", el.h);
+                prop_num("x1", el.x1); prop_num("y1", el.y1);
+                prop_num("thickness", el.thickness);
+                prop_num("start_deg", el.start_deg); prop_num("sweep_deg", el.sweep_deg);
+                prop_num("radius", el.radius); prop_num("border_w", el.border_w);
+                if (prop_num("font_size", el.font_size)) el.font_size = std::clamp(el.font_size, 6.0f, 96.0f);
+                if (prop_num("opacity", el.opacity)) el.opacity = std::clamp(el.opacity, 0.0f, 1.0f);
+                float ch = 0.0f;
+                if (prop_num("r", ch)) el.r = std::clamp(ch, 0.0f, 1.0f);
+                if (prop_num("g", ch)) el.g = std::clamp(ch, 0.0f, 1.0f);
+                if (prop_num("b", ch)) el.b = std::clamp(ch, 0.0f, 1.0f);
+                if (prop_num("a", ch)) el.a = std::clamp(ch, 0.0f, 1.0f);
+                if (prop_num("r1", ch)) el.r1 = std::clamp(ch, 0.0f, 1.0f);
+                if (prop_num("g1", ch)) el.g1 = std::clamp(ch, 0.0f, 1.0f);
+                if (prop_num("b1", ch)) el.b1 = std::clamp(ch, 0.0f, 1.0f);
+                if (prop_num("a1", ch)) el.a1 = std::clamp(ch, 0.0f, 1.0f);
+                if (prop_num("value", value_override)) {
+                    has_value_override = true;
+                    value_override = std::clamp(value_override, 0.0f, 100.0f);
+                }
+                auto tit = ov->props.find("text");
+                if (tit != ov->props.end()) {
+                    has_text_override = true;
+                    text_override = truncate_utf8_bytes(tit->second.as_string(), kMaxTextLen);
+                }
+            }
+        }
         if (el.has_clip) {
             push_u32(out_bytes, WDE_CMD_PUSH_CLIP);
             push_f32(out_bytes, el.clip_x); push_f32(out_bytes, el.clip_y);
@@ -524,7 +579,9 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
             push_f32(out_bytes, el.r); push_f32(out_bytes, el.g); push_f32(out_bytes, el.b); push_f32(out_bytes, el.a);
             cmd_count++;
         } else if (el.kind == ElementKind::Bar) {
-            int32_t pct = resolve_metric_percent(*p, el.value_key, data);
+            int32_t pct = has_value_override
+                ? std::clamp(static_cast<int32_t>(std::lround(value_override)), 0, 100)
+                : resolve_metric_percent(*p, el.value_key, data);
             // Track
             push_u32(out_bytes, WDE_CMD_ROUND_RECT);
             push_f32(out_bytes, el.x); push_f32(out_bytes, el.y); push_f32(out_bytes, el.w); push_f32(out_bytes, el.h); push_f32(out_bytes, el.radius);
@@ -541,7 +598,9 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
             }
         } else if (el.kind == ElementKind::Ring) {
             float sweep = el.sweep_deg;
-            if (!el.value_key.empty()) {
+            if (has_value_override) {
+                sweep = (value_override / 100.0f) * 360.0f;
+            } else if (!el.value_key.empty()) {
                 int32_t pct = resolve_metric_percent(*p, el.value_key, data);
                 sweep = (static_cast<float>(pct) / 100.0f) * 360.0f;
             }
@@ -552,7 +611,7 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
             push_f32(out_bytes, el.r); push_f32(out_bytes, el.g); push_f32(out_bytes, el.b); push_f32(out_bytes, el.a);
             cmd_count++;
         } else if (el.kind == ElementKind::Text) {
-            std::string rendered = resolve_template(*p, el.text, data);
+            std::string rendered = has_text_override ? text_override : resolve_template(*p, el.text, data);
             uint32_t slen = static_cast<uint32_t>(rendered.size());
             push_u32(out_bytes, WDE_CMD_TEXT_UTF8);
             push_f32(out_bytes, el.x); push_f32(out_bytes, el.y); push_f32(out_bytes, el.font_size);
@@ -579,18 +638,58 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
     return true;
 }
 
+bool PluginManager::run_click(int32_t index, const std::string& zone_id, float x, float y, const PluginSceneData& data) {
+    auto* p = get(index);
+    BehaviorState* bs = behavior_for(index);
+    if (!p || !p->enabled || !bs || !bs->active) return false;
+    bs->context.manifest = p;
+    bs->context.denied_attempts = &p->denied_attempts;
+    bs->context.data = to_behavior_data(data);
+    bs->context.now_ms = static_cast<uint64_t>(GetTickCount64());
+    std::vector<BehaviorValue> args;
+    args.push_back(BehaviorValue::make_string(zone_id));
+    args.push_back(BehaviorValue::make_number(x));
+    args.push_back(BehaviorValue::make_number(y));
+    return run_behavior_handler(bs->program, bs->context, "on_click", args);
+}
+
 int32_t PluginManager::check_hot_reload() {
     int32_t reloaded = 0;
-    for (auto& p : plugins_) {
-        FILETIME ft{};
+    for (size_t i = 0; i < plugins_.size(); ++i) {
+        PluginManifest& p = plugins_[i];
+        uint64_t ft = 0;
         if (!get_file_write_time(p.manifest_path, ft)) continue;
-        if (CompareFileTime(&ft, &p.last_write_time) != 0) {
+        if (ft != p.last_write_time) {
+            ManifestValidationResult diag;
             PluginManifest updated{};
-            if (load_manifest_file(p.manifest_path, updated, p.granted_caps, true)) {
+            if (load_manifest_file(p.manifest_path, updated, p.granted_caps, true, &diag)) {
+                bool id_conflict = (updated.id != p.id);
+                if (!id_conflict) {
+                    for (size_t j = 0; j < plugins_.size(); ++j) {
+                        if (j != i && plugins_[j].id == updated.id) {
+                            id_conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if (id_conflict) {
+                    ManifestValidationResult id_diag;
+                    id_diag.add(ManifestDiagnostic::Severity::Error, 0, "widget", "id",
+                                "hot reload rejected: [widget].id cannot change from '" + p.id +
+                                "' to '" + updated.id + "'");
+                    record_issue(p.dir_path, p.manifest_path, id_diag);
+                    p.last_write_time = ft;
+                    continue;
+                }
+                clear_issue_for_manifest(p.manifest_path);
                 updated.enabled = p.enabled;
                 updated.denied_attempts = p.denied_attempts;
                 p = std::move(updated);
+                init_behavior_state(i);
                 reloaded++;
+            } else {
+                record_issue(p.dir_path, p.manifest_path, diag);
+                p.last_write_time = ft;
             }
         }
     }
@@ -608,7 +707,10 @@ std::string PluginManager::format_info(int32_t index) const {
         << " opt=" << p->optional_caps
         << " grant=" << p->granted_caps
         << " denied=" << p->denied_attempts
-        << " elements=" << p->elements.size();
+        << " elements=" << p->elements.size()
+        << " zones=" << p->zones.size()
+        << " script=" << (p->script_file.empty() ? 0 : 1)
+        << " warnings=" << p->warning_count;
     return oss.str();
 }
 

@@ -1,4 +1,4 @@
-/* renderer_api.h — Revision 3 / ABI v4 (hardened, extensible scalar + opaque-handle + flat-buffer contract) */
+/* renderer_api.h — ABI v7 (hardened, extensible scalar + opaque-handle + flat-buffer contract) */
 #pragma once
 
 #include <stdint.h>
@@ -78,7 +78,9 @@ enum {
     WDE_BACKDROP_MICA    = 2
 };
 
-/* Track B capability/provider constants. */
+/* Track B capability/provider constants.
+ * NOTE: this is the plugin capability bitmask namespace (wde_plugin_get_layout /
+ * wde_plugin_set_cap_grant); it is independent of the WDE_CAP_* host feature bits above. */
 #define WDE_CAP_BATTERY        (1u << 6)  /* plugin cap bitmask */
 
 /* Log levels for wde_host_pop_log_utf8(). */
@@ -112,7 +114,9 @@ enum {
     WDE_EVENT_ZONE_CLICK          = 13, /* a=zone_id, b=client_x, c=client_y */
     WDE_EVENT_TRAY_CLICK          = 14, /* left-click tray icon or Ctrl+Alt+Shift+M */
     WDE_EVENT_RESET_POSITIONS     = 15, /* user triggered Reset Positions */
-    WDE_EVENT_MENU_CMD            = 16  /* a=custom menu item_id */
+    WDE_EVENT_MENU_CMD            = 16, /* a=custom menu item_id */
+    WDE_EVENT_TEXT_INPUT          = 17, /* a=Unicode codepoint (WM_CHAR) */
+    WDE_EVENT_WHEEL               = 18  /* a=wheel delta */
 };
 
 /* Flat little-endian scene stream commands ('WDE1' v1 & 'WDE2' v2):
@@ -173,12 +177,16 @@ WDE_API int32_t  WDE_CALL wde_window_create(
     uint32_t title_len,
     WidgetWindow** out_window);
 WDE_API uint64_t WDE_CALL wde_window_get_id(WidgetWindow* win);
+/* Window coordinates: wde_window_get_bounds() returns physical pixels (x, y, w, h),
+ * wde_window_get_logical_size() returns DPI-scaled logical w/h, and
+ * wde_window_set_bounds() takes physical x/y with logical w/h.
+ * wde_window_ensure_on_screen() returns 1 if the window was moved, 0 otherwise. */
 WDE_API int32_t  WDE_CALL wde_window_get_bounds(WidgetWindow* win, int32_t* out_x, int32_t* out_y, int32_t* out_w, int32_t* out_h);
 WDE_API int32_t  WDE_CALL wde_window_get_logical_size(WidgetWindow* win, int32_t* out_w, int32_t* out_h);
 WDE_API int32_t  WDE_CALL wde_window_get_dpi_percent(WidgetWindow* win);
 WDE_API int32_t  WDE_CALL wde_window_get_monitor_id_utf8(WidgetWindow* win, uint8_t* buf, uint32_t cap, uint32_t* out_len);
 WDE_API int32_t  WDE_CALL wde_window_ensure_on_screen(WidgetWindow* win);
-WDE_API int32_t  WDE_CALL wde_window_set_bounds(WidgetWindow* win, int32_t x, int32_t y, int32_t w, int32_t h);
+WDE_API int32_t  WDE_CALL wde_window_set_bounds(WidgetWindow* win, int32_t x, int32_t y, int32_t logical_w, int32_t logical_h);
 WDE_API int32_t  WDE_CALL wde_window_set_mode(WidgetWindow* win, uint32_t flags);
 WDE_API int32_t  WDE_CALL wde_window_get_mode(WidgetWindow* win);
 WDE_API int32_t  WDE_CALL wde_window_set_opacity(WidgetWindow* win, double alpha);
@@ -326,6 +334,12 @@ WDE_API int32_t  WDE_CALL wde_plugin_get_info_utf8(WidgetHost* host, int32_t ind
 WDE_API int32_t  WDE_CALL wde_plugin_get_id_utf8(WidgetHost* host, int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len);
 WDE_API int32_t  WDE_CALL wde_plugin_get_layout(WidgetHost* host, int32_t index, int32_t* out_x, int32_t* out_y, int32_t* out_w, int32_t* out_h, int32_t* out_flags);
 WDE_API int32_t  WDE_CALL wde_plugin_get_denied_count(WidgetHost* host, int32_t index);
+WDE_API int32_t  WDE_CALL wde_plugin_get_version_utf8(WidgetHost* host, int32_t index, uint8_t* buf, uint32_t cap, uint32_t* out_len);
+WDE_API int32_t  WDE_CALL wde_plugin_get_element_count(WidgetHost* host, int32_t index);
+WDE_API int32_t  WDE_CALL wde_plugin_get_warning_count(WidgetHost* host, int32_t index);
+WDE_API int32_t  WDE_CALL wde_plugins_issue_count(WidgetHost* host);
+WDE_API int32_t  WDE_CALL wde_plugin_get_issue_name_utf8(WidgetHost* host, int32_t issue_index, uint8_t* buf, uint32_t cap, uint32_t* out_len);
+WDE_API int32_t  WDE_CALL wde_plugin_get_issue_summary_utf8(WidgetHost* host, int32_t issue_index, uint8_t* buf, uint32_t cap, uint32_t* out_len);
 WDE_API int32_t  WDE_CALL wde_plugin_set_enabled(WidgetHost* host, int32_t index, int32_t enabled);
 WDE_API int32_t  WDE_CALL wde_plugin_set_cap_grant(WidgetHost* host, int32_t index, uint32_t cap_bit, int32_t granted);
 WDE_API int32_t  WDE_CALL wde_plugin_render(WidgetHost* host, int32_t index, WidgetRenderer* ren);
@@ -378,6 +392,9 @@ WDE_API int32_t  WDE_CALL wde_manager_is_visible(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_manager_toggle(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_manager_render(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_manager_handle_zone_click(WidgetHost* host, int32_t zone_id);
+/* Docs tab text/wheel input. Return 1 if state changed, 0 if ignored/unchanged, negative on error. */
+WDE_API int32_t  WDE_CALL wde_manager_handle_text_input(WidgetHost* host, int32_t codepoint);
+WDE_API int32_t  WDE_CALL wde_manager_handle_wheel(WidgetHost* host, int32_t delta);
 WDE_API void     WDE_CALL wde_manager_destroy(WidgetHost* host);
 
 #ifdef __cplusplus

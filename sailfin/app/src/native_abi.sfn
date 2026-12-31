@@ -1,5 +1,5 @@
 // sailfin/app/src/native_abi.sfn
-// Scalar + opaque-handle C ABI wrapper module for wde_native.dll (ABI v3).
+// Scalar + opaque-handle C ABI wrapper module for wde_native.dll (ABI v7).
 //
 // Sailfin 0.12.0 note: importing a raw `extern fn` across modules mangles its
 // link symbol (e.g. `foo__native_abi`). Keeping `extern fn` private to this
@@ -28,11 +28,13 @@ extern fn wde_window_create(
 ) -> i32;
 extern fn wde_window_get_id(win: *u8) -> i64;
 extern fn wde_window_get_bounds(win: *u8, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32) -> i32;
+extern fn wde_window_get_logical_size(win: *u8, out_w: *i32, out_h: *i32) -> i32;
 extern fn wde_window_get_dpi_percent(win: *u8) -> i32;
 extern fn wde_window_get_monitor_id_utf8(win: *u8, buf: *u8, cap: i32, out_len: *i32) -> i32;
 extern fn wde_window_ensure_on_screen(win: *u8) -> i32;
 extern fn wde_window_set_bounds(win: *u8, x: i32, y: i32, w: i32, h: i32) -> i32;
 extern fn wde_window_set_mode(win: *u8, flags: i32) -> i32;
+extern fn wde_window_get_mode(win: *u8) -> i32;
 extern fn wde_window_set_opacity(win: *u8, alpha: f64) -> i32;
 extern fn wde_window_set_backdrop(win: *u8, backdrop_mode: i32) -> i32;
 extern fn wde_window_set_snap_enabled(host: *u8, enabled: i32) -> i32;
@@ -53,10 +55,18 @@ extern fn wde_window_destroy(win: *u8) -> void;
 
 extern fn wde_renderer_attach(host: *u8, win: *u8, out_ren: **u8) -> i32;
 extern fn wde_renderer_resize(ren: *u8, phys_w: i32, phys_h: i32, dpi_scale: f64) -> i32;
+extern fn wde_renderer_upload_texture_rgba8(
+    host: *u8, tex_id: i32, width: i32, height: i32, rgba_pixels: *u8, byte_len: i32
+) -> i32;
+extern fn wde_renderer_destroy_texture(host: *u8, tex_id: i32) -> i32;
 extern fn wde_renderer_present(ren: *u8, sync_interval: i32) -> i32;
 extern fn wde_renderer_get_stats(
     ren: *u8, out_presents: *i32, out_draws: *i32,
     out_glyphs_cached: *i32, out_atlas_uploads: *i32
+) -> i32;
+extern fn wde_renderer_get_ext_stats(
+    ren: *u8, out_truncated: *i32, out_clip_batches: *i32,
+    out_textures_alive: *i32, out_last_atlas_rows: *i32
 ) -> i32;
 extern fn wde_renderer_simulate_device_loss(host: *u8) -> i32;
 extern fn wde_renderer_recover_device(host: *u8) -> i32;
@@ -86,6 +96,12 @@ extern fn wde_scene_text_utf8(
 ) -> i32;
 extern fn wde_scene_push_clip(scene: *u8, x: f64, y: f64, w: f64, h: f64) -> i32;
 extern fn wde_scene_pop_clip(scene: *u8) -> i32;
+extern fn wde_scene_image(
+    scene: *u8, tex_id: i32,
+    x: f64, y: f64, w: f64, h: f64,
+    u0: f64, v0: f64, u1: f64, v1: f64,
+    r: f64, g: f64, b: f64, a: f64
+) -> i32;
 extern fn wde_scene_circle_ring(
     scene: *u8, cx: f64, cy: f64, radius: f64, thickness: f64,
     start_deg: f64, sweep_deg: f64,
@@ -93,6 +109,7 @@ extern fn wde_scene_circle_ring(
 ) -> i32;
 extern fn wde_scene_push_opacity(scene: *u8, alpha: f64) -> i32;
 extern fn wde_scene_pop_opacity(scene: *u8) -> i32;
+extern fn wde_scene_set_transform(scene: *u8, tx: f64, ty: f64, sx: f64, sy: f64, angle_rad: f64) -> i32;
 extern fn wde_scene_submit(scene: *u8, ren: *u8) -> i32;
 extern fn wde_scene_destroy(scene: *u8) -> void;
 
@@ -123,6 +140,7 @@ extern fn wde_sys_get_state_path_utf8(buf: *u8, cap: i32, out_len: *i32) -> i32;
 extern fn wde_plugins_scan(host: *u8, dir_utf8: *u8, dir_len: i32) -> i32;
 extern fn wde_plugins_count(host: *u8) -> i32;
 extern fn wde_plugin_get_info_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32;
+extern fn wde_plugin_get_id_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32;
 extern fn wde_plugin_get_layout(host: *u8, index: i32, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32, out_flags: *i32) -> i32;
 extern fn wde_plugin_get_denied_count(host: *u8, index: i32) -> i32;
 extern fn wde_plugin_set_enabled(host: *u8, index: i32, enabled: i32) -> i32;
@@ -179,8 +197,16 @@ fn window_get_id(win: *u8) -> i64 { return wde_window_get_id(win); }
 fn window_get_bounds(win: *u8, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32) -> i32 {
     return wde_window_get_bounds(win, out_x, out_y, out_w, out_h);
 }
+fn window_get_logical_size(win: *u8, out_w: *i32, out_h: *i32) -> i32 {
+    return wde_window_get_logical_size(win, out_w, out_h);
+}
 fn window_get_dpi_percent(win: *u8) -> i32 { return wde_window_get_dpi_percent(win); }
 fn window_ensure_on_screen(win: *u8) -> i32 { return wde_window_ensure_on_screen(win); }
+fn window_set_bounds(win: *u8, x: i32, y: i32, w: i32, h: i32) -> i32 {
+    return wde_window_set_bounds(win, x, y, w, h);
+}
+fn window_set_mode(win: *u8, flags: i32) -> i32 { return wde_window_set_mode(win, flags); }
+fn window_get_mode(win: *u8) -> i32 { return wde_window_get_mode(win); }
 fn window_set_opacity(win: *u8, alpha: f64) -> i32 { return wde_window_set_opacity(win, alpha); }
 fn window_set_backdrop(win: *u8, mode: i32) -> i32 { return wde_window_set_backdrop(win, mode); }
 fn window_set_snap_enabled(host: *u8, enabled: i32) -> i32 { return wde_window_set_snap_enabled(host, enabled); }
@@ -201,9 +227,16 @@ fn window_destroy(win: *u8) -> void { wde_window_destroy(win); }
 
 fn renderer_attach(host: *u8, win: *u8, out_ren: **u8) -> i32 { return wde_renderer_attach(host, win, out_ren); }
 fn renderer_resize(ren: *u8, phys_w: i32, phys_h: i32, dpi_scale: f64) -> i32 { return wde_renderer_resize(ren, phys_w, phys_h, dpi_scale); }
+fn renderer_upload_texture_rgba8(host: *u8, tex_id: i32, width: i32, height: i32, rgba_pixels: *u8, byte_len: i32) -> i32 {
+    return wde_renderer_upload_texture_rgba8(host, tex_id, width, height, rgba_pixels, byte_len);
+}
+fn renderer_destroy_texture(host: *u8, tex_id: i32) -> i32 { return wde_renderer_destroy_texture(host, tex_id); }
 fn renderer_present(ren: *u8, sync_interval: i32) -> i32 { return wde_renderer_present(ren, sync_interval); }
 fn renderer_get_stats(ren: *u8, out_presents: *i32, out_draws: *i32, out_glyphs_cached: *i32, out_atlas_uploads: *i32) -> i32 {
     return wde_renderer_get_stats(ren, out_presents, out_draws, out_glyphs_cached, out_atlas_uploads);
+}
+fn renderer_get_ext_stats(ren: *u8, out_truncated: *i32, out_clip_batches: *i32, out_textures_alive: *i32, out_last_atlas_rows: *i32) -> i32 {
+    return wde_renderer_get_ext_stats(ren, out_truncated, out_clip_batches, out_textures_alive, out_last_atlas_rows);
 }
 fn renderer_simulate_device_loss(host: *u8) -> i32 { return wde_renderer_simulate_device_loss(host); }
 fn renderer_recover_device(host: *u8) -> i32 { return wde_renderer_recover_device(host); }
@@ -226,11 +259,17 @@ fn scene_text_utf8(scene: *u8, x: f64, y: f64, font_size: f64, r: f64, g: f64, b
 }
 fn scene_push_clip(scene: *u8, x: f64, y: f64, w: f64, h: f64) -> i32 { return wde_scene_push_clip(scene, x, y, w, h); }
 fn scene_pop_clip(scene: *u8) -> i32 { return wde_scene_pop_clip(scene); }
+fn scene_image(scene: *u8, tex_id: i32, x: f64, y: f64, w: f64, h: f64, u0: f64, v0: f64, u1: f64, v1: f64, r: f64, g: f64, b: f64, a: f64) -> i32 {
+    return wde_scene_image(scene, tex_id, x, y, w, h, u0, v0, u1, v1, r, g, b, a);
+}
 fn scene_circle_ring(scene: *u8, cx: f64, cy: f64, radius: f64, thickness: f64, start_deg: f64, sweep_deg: f64, r: f64, g: f64, b: f64, a: f64) -> i32 {
     return wde_scene_circle_ring(scene, cx, cy, radius, thickness, start_deg, sweep_deg, r, g, b, a);
 }
 fn scene_push_opacity(scene: *u8, alpha: f64) -> i32 { return wde_scene_push_opacity(scene, alpha); }
 fn scene_pop_opacity(scene: *u8) -> i32 { return wde_scene_pop_opacity(scene); }
+fn scene_set_transform(scene: *u8, tx: f64, ty: f64, sx: f64, sy: f64, angle_rad: f64) -> i32 {
+    return wde_scene_set_transform(scene, tx, ty, sx, sy, angle_rad);
+}
 fn scene_submit(scene: *u8, ren: *u8) -> i32 { return wde_scene_submit(scene, ren); }
 fn scene_destroy(scene: *u8) -> void { wde_scene_destroy(scene); }
 
@@ -264,6 +303,9 @@ fn plugins_scan(host: *u8, dir_utf8: *u8, dir_len: i32) -> i32 { return wde_plug
 fn plugins_count(host: *u8) -> i32 { return wde_plugins_count(host); }
 fn plugin_get_info_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32 {
     return wde_plugin_get_info_utf8(host, index, buf, cap, out_len);
+}
+fn plugin_get_id_utf8(host: *u8, index: i32, buf: *u8, cap: i32, out_len: *i32) -> i32 {
+    return wde_plugin_get_id_utf8(host, index, buf, cap, out_len);
 }
 fn plugin_get_layout(host: *u8, index: i32, out_x: *i32, out_y: *i32, out_w: *i32, out_h: *i32, out_flags: *i32) -> i32 {
     return wde_plugin_get_layout(host, index, out_x, out_y, out_w, out_h, out_flags);

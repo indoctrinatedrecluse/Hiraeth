@@ -370,6 +370,7 @@ LRESULT CALLBACK widget_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if (const HitZone* hz = find_hit_zone(state, cx, cy)) {
                     if (hz->kind == WDE_ZONE_BUTTON) {
                         state->pressed_zone_id = hz->zone_id;
+                        SetFocus(hwnd);
                         SetCapture(hwnd);
                         return 0;
                     }
@@ -395,6 +396,18 @@ LRESULT CALLBACK widget_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 }
             }
             push_event(state, WDE_EVENT_POINTER_UP, cx, cy, 0);
+            return 0;
+        }
+
+        case WM_CHAR: {
+            if (wParam > 0 && wParam < 0x110000u) {
+                push_event(state, WDE_EVENT_TEXT_INPUT, static_cast<int32_t>(wParam));
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            push_event(state, WDE_EVENT_WHEEL, GET_WHEEL_DELTA_WPARAM(wParam));
             return 0;
         }
 
@@ -600,16 +613,25 @@ uint32_t get_window_dpi_percent(HWND hwnd) {
 bool ensure_window_on_screen(NativeWindow* state) {
     if (state == nullptr || state->hwnd == nullptr) return false;
     RECT wr{ state->x, state->y, state->x + state->width, state->y + state->height };
-    HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONULL);
-    if (mon != nullptr) return false;
-
-    HMONITOR primary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+    if (mon == nullptr) return false;
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(primary, &mi)) return false;
+    if (!GetMonitorInfoW(mon, &mi)) return false;
 
-    const int32_t nx = std::clamp<int32_t>(state->x, mi.rcWork.left + 16, std::max<int32_t>(mi.rcWork.left + 16, mi.rcWork.right - state->width - 16));
-    const int32_t ny = std::clamp<int32_t>(state->y, mi.rcWork.top + 16, std::max<int32_t>(mi.rcWork.top + 16, mi.rcWork.bottom - state->height - 16));
+    const RECT& wa = mi.rcWork;
+    auto clamp_axis = [](int32_t pos, int32_t size, int32_t lo, int32_t hi) -> int32_t {
+        if (size >= (hi - lo)) return lo;
+        const int32_t margin = std::min<int32_t>(16, (hi - lo - size) / 2);
+        const int32_t min_pos = lo + margin;
+        const int32_t max_pos = hi - size - margin;
+        return std::clamp(pos, min_pos, std::max(min_pos, max_pos));
+    };
+
+    const int32_t nx = clamp_axis(state->x, state->width, wa.left, wa.right);
+    const int32_t ny = clamp_axis(state->y, state->height, wa.top, wa.bottom);
+    if (nx == state->x && ny == state->y) return false;
+
     state->x = nx;
     state->y = ny;
     SetWindowPos(state->hwnd, nullptr, nx, ny, state->width, state->height, SWP_NOZORDER | SWP_NOACTIVATE);
