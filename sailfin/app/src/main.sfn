@@ -722,6 +722,8 @@ fn main() -> i32 ![io] {
                     sample_head = (sample_head + 1) % sample_cap;
 
                     if pomo_running {
+                        // Monotonic deadline: if the host is suspended or stalled past pomo_end_ms,
+                        // expiration is detected on the next tick and transitions Focus <-> Break cleanly.
                         let mut rem_ms: i64 = pomo_end_ms - now_ms;
                         if rem_ms < 0 { rem_ms = 0; }
                         pomo_remain_sec = ((rem_ms + 999) / 1000) as i32;

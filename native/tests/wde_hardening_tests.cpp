@@ -947,6 +947,117 @@ fn on_click(zone, x, y) {
         wde::reset_behavior_context(ctx, &pm, nullptr);
         check(!wde::run_behavior_handler(prog, ctx, "on_load", {}) && !ctx.last_error.empty(),
               "deep recursion cleanly aborted by script VM limit");
+
+        // Pathological deeply nested expression must fail compile cleanly (kMaxParseDepth).
+        std::string deep_expr = "fn on_load() { let x = ";
+        for (int i = 0; i < 120; ++i) deep_expr += "(";
+        deep_expr += "1";
+        for (int i = 0; i < 120; ++i) deep_expr += ")";
+        deep_expr += " }\n";
+        wde::BehaviorProgram deep_prog;
+        std::string deep_err;
+        check(!wde::compile_behavior_script(deep_expr, deep_prog, deep_err) && !deep_err.empty(),
+              "pathological nested expression rejected by parser depth limit");
+
+        // Infinite loop must abort at step budget without hanging.
+        wde::BehaviorProgram loop_prog;
+        std::string loop_err;
+        check(wde::compile_behavior_script("let n = 0\nfn on_load() { while true { n = n + 1 } }\n", loop_prog, loop_err),
+              "step-budget loop script compiles");
+        wde::BehaviorContext loop_ctx;
+        wde::reset_behavior_context(loop_ctx, &pm, nullptr);
+        check(!wde::run_behavior_handler(loop_prog, loop_ctx, "on_load", {}) && !loop_ctx.last_error.empty(),
+              "infinite loop aborted cleanly by script VM step budget");
+
+        // Exponential string growth pressure must stay bounded without crashing or OOM.
+        wde::BehaviorProgram str_prog;
+        std::string str_err;
+        check(wde::compile_behavior_script(
+                  "let s = \"aaaa\"\nfn on_load() { let i = 0\nwhile i < 20 { s = s + s\ni = i + 1 } }\n",
+                  str_prog, str_err),
+              "string-growth stress script compiles");
+        wde::BehaviorContext str_ctx;
+        wde::reset_behavior_context(str_ctx, &pm, nullptr);
+        // Either cleanly errors at kMaxStringLen or completes with a bounded string.
+        const bool str_ok = wde::run_behavior_handler(str_prog, str_ctx, "on_load", {});
+        check(!str_ok ? !str_ctx.last_error.empty() : true,
+              "string-growth stress handled safely within VM limits");
+
+        // Excessive variable declarations (> kMaxVariables) must abort cleanly.
+        std::string many_vars;
+        for (int i = 0; i < 150; ++i) many_vars += "let v" + std::to_string(i) + " = " + std::to_string(i) + "\n";
+        many_vars += "fn on_load() {}\n";
+        wde::BehaviorProgram var_prog;
+        std::string var_err;
+        if (wde::compile_behavior_script(many_vars, var_prog, var_err)) {
+            wde::BehaviorContext var_ctx;
+            wde::reset_behavior_context(var_ctx, &pm, nullptr);
+            check(!wde::run_behavior_handler(var_prog, var_ctx, "on_load", {}) && !var_ctx.last_error.empty(),
+                  "excessive variable count aborted cleanly by script VM limit");
+        } else {
+            check(!var_err.empty(), "excessive variable count rejected at compile time");
+        }
+    }
+    // StateStore stress: empty file, truncated line, binary NULs, and oversized >1 MiB file.
+    {
+        write_file(state_file, "");
+        check(wde_state_load(host, reinterpret_cast<const uint8_t*>(state_file.c_str()),
+                             static_cast<uint32_t>(state_file.size())) == WDE_OK,
+              "wde_state_load accepts empty file");
+
+        std::string partial = "[widget.part]\nx=12\ny=\n";
+        partial.push_back('\0');
+        partial += "flags=1\n";
+        write_file(state_file, partial);
+        check(wde_state_load(host, reinterpret_cast<const uint8_t*>(state_file.c_str()),
+                             static_cast<uint32_t>(state_file.size())) == WDE_OK,
+              "wde_state_load survives truncated line and embedded NUL");
+
+        std::string huge_state(1024u * 1024u + 16u, 'x');
+        write_file(state_file, huge_state);
+        check(wde_state_load(host, reinterpret_cast<const uint8_t*>(state_file.c_str()),
+                             static_cast<uint32_t>(state_file.size())) != WDE_OK,
+              "wde_state_load rejects oversized (>1 MiB) state file");
+    }
+    // Partial multi-target recovery failure (target 2 of 3) + rollback + subsequent retry.
+    {
+        WidgetHost* rec_host = nullptr;
+        check(wde_host_create(WDE_ADAPTER_LOW_POWER, &rec_host) == WDE_OK && rec_host != nullptr,
+              "partial recovery: create isolated host");
+        WidgetWindow* rw[3]{};
+        WidgetRenderer* rr[3]{};
+        const char* rtitles[3] = { "RecoveryTarget1", "RecoveryTarget2", "RecoveryTarget3" };
+        bool setup_ok = true;
+        for (int i = 0; i < 3; ++i) {
+            setup_ok = setup_ok &&
+                wde_window_create(rec_host, 20 + i * 110, 20, 96, 64, WDE_WIN_TRANSPARENT,
+                                  reinterpret_cast<const uint8_t*>(rtitles[i]),
+                                  static_cast<uint32_t>(std::strlen(rtitles[i])), &rw[i]) == WDE_OK &&
+                wde_renderer_attach(rec_host, rw[i], &rr[i]) == WDE_OK;
+        }
+        check(setup_ok, "partial recovery: 3 targets created");
+        HWND bad_hwnd = FindWindowW(L"HiraethWidgetWindowClass", L"RecoveryTarget2");
+        check(bad_hwnd != nullptr && DestroyWindow(bad_hwnd) == TRUE,
+              "partial recovery: invalidate target #2 HWND");
+        check(wde_renderer_recover_device(rec_host) != WDE_OK,
+              "partial recovery: fails cleanly on invalid target #2");
+        // Remove the broken target and verify recovery succeeds cleanly on retry.
+        wde_renderer_destroy(rr[1]);
+        wde_window_destroy(rw[1]);
+        rr[1] = nullptr; rw[1] = nullptr;
+        check(wde_renderer_recover_device(rec_host) == WDE_OK,
+              "partial recovery: retry succeeds after removing broken target");
+        WidgetScene* rs = nullptr;
+        check(wde_scene_create(&rs) == WDE_OK && rs != nullptr, "partial recovery: create scene");
+        wde_scene_clear(rs, 0.0, 0.0, 0.0, 0.0);
+        wde_scene_round_rect(rs, 4, 4, 40, 24, 6, 0.2, 0.7, 0.9, 0.9, 0, 0, 0, 0, 0);
+        check(wde_scene_submit(rs, rr[0]) == WDE_OK && wde_renderer_present(rr[0], 0) == WDE_OK &&
+              wde_scene_submit(rs, rr[2]) == WDE_OK && wde_renderer_present(rr[2], 0) == WDE_OK,
+              "partial recovery: surviving targets render cleanly after retry");
+        check(wde_host_get_debug_error_count(rec_host) == 0,
+              "partial recovery: D3D12 debug layer error count == 0");
+        wde_scene_destroy(rs);
+        wde_host_destroy(rec_host);
     }
     std::filesystem::remove(state_file);
 

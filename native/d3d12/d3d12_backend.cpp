@@ -649,7 +649,10 @@ bool D3D12DeviceContext::create_gpu_texture_for_entry(TextureEntry& entry, std::
 
     ID3D12CommandList* lists[] = { cmd.Get() };
     cmd_queue_->ExecuteCommandLists(1, lists);
-    drain_gpu();
+    if (!drain_gpu()) {
+        err_out = "create_gpu_texture_for_entry: GPU drain failed after texture upload";
+        return false;
+    }
     entry.upload_buf.Reset();
     entry.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
@@ -674,7 +677,10 @@ bool D3D12DeviceContext::upload_texture_rgba8(uint32_t tex_id, uint32_t width, u
         return false;
     }
 
-    drain_gpu();
+    if (!drain_gpu()) {
+        err_out = "upload_texture_rgba8: GPU drain failed";
+        return false;
+    }
     auto it = textures_.find(tex_id);
     uint32_t slot = 0;
     if (it != textures_.end()) {
@@ -719,13 +725,16 @@ bool D3D12DeviceContext::destroy_texture(uint32_t tex_id) {
     return true;
 }
 
-void D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_start_row, uint32_t& out_rows) {
+bool D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_start_row, uint32_t& out_rows, std::string& err_out) {
     out_rows = 0;
     out_start_row = 0;
-    if (!atlas_.is_dirty() || !atlas_tex_ || !atlas_upload_) return;
+    if (!atlas_.is_dirty() || !atlas_tex_ || !atlas_upload_) return true;
 
     if (atlas_state_ != D3D12_RESOURCE_STATE_COMMON) {
-        drain_gpu();
+        if (!drain_gpu()) {
+            err_out = "record_atlas_upload_if_dirty: GPU drain failed before staging update";
+            return false;
+        }
     }
 
     const uint32_t sz = atlas_.size();
@@ -736,8 +745,10 @@ void D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList*
 
     uint8_t* mapped = nullptr;
     D3D12_RANGE read_none{ 0, 0 };
-    if (FAILED(atlas_upload_->Map(0, &read_none, reinterpret_cast<void**>(&mapped)))) {
-        return;
+    HRESULT map_hr = atlas_upload_->Map(0, &read_none, reinterpret_cast<void**>(&mapped));
+    if (FAILED(map_hr)) {
+        err_out = hr_msg("Map(AtlasUpload)", map_hr);
+        return false;
     }
     const uint8_t* src = atlas_.pixels();
     for (uint32_t r = 0; r < row_count; ++r) {
@@ -776,10 +787,11 @@ void D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList*
     cmd->ResourceBarrier(1, &b2);
     atlas_state_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
-    // Dirty rows are cleared only after Present succeeds so a failed submission
-    // re-uploads the glyph band instead of leaving stale/blank pixels.
+    // Dirty rows are cleared only after ExecuteCommandLists + Signal succeed so a failed
+    // submission re-uploads the glyph band instead of leaving stale/blank pixels.
     out_start_row = copy_start;
     out_rows = row_count;
+    return true;
 }
 
 bool D3D12DeviceContext::create_instance_upload_buffers(SwapChainTarget* target, uint32_t capacity, std::string& err_out) {
@@ -840,7 +852,10 @@ bool D3D12DeviceContext::ensure_instance_capacity(SwapChainTarget* target, uint3
     }
     if (needed <= target->instance_capacity) return true;
 
-    drain_gpu();
+    if (!drain_gpu()) {
+        err_out = "ensure_instance_capacity: GPU drain failed before resizing upload buffers";
+        return false;
+    }
     uint32_t cap = std::max(target->instance_capacity, kInitialInstancesPerFrame);
     while (cap < needed && cap < kMaxInstancesPerFrame) cap *= 2u;
     if (cap > kMaxInstancesPerFrame) cap = kMaxInstancesPerFrame;
@@ -940,29 +955,31 @@ bool D3D12DeviceContext::wait_for_fence(uint64_t value, std::string& err_out) {
     return true;
 }
 
-void D3D12DeviceContext::drain_gpu() {
-    if (!cmd_queue_ || !fence_ || fence_event_ == nullptr) return;
+bool D3D12DeviceContext::drain_gpu() {
+    if (!cmd_queue_ || !fence_ || fence_event_ == nullptr) return false;
     if (device_ && device_->GetDeviceRemovedReason() != S_OK) {
         device_lost_ = true;
-        return;
+        return false;
     }
     if (fence_->GetCompletedValue() == UINT64_MAX) {
         device_lost_ = true;
-        return;
+        return false;
     }
     const uint64_t v = next_fence_value_++;
     const HRESULT hr = cmd_queue_->Signal(fence_.Get(), v);
     if (FAILED(hr)) {
-        if (device_ && device_->GetDeviceRemovedReason() != S_OK) {
-            device_lost_ = true;
-        }
+        // Poison the context so callers cannot modify/reuse in-flight resources unsafely.
+        device_lost_ = true;
         log_msg(kLogError, hr_msg("drain_gpu: CommandQueue::Signal failed", hr));
-        return;
+        return false;
     }
     std::string wait_err;
     if (!wait_for_fence(v, wait_err)) {
+        device_lost_ = true;
         log_msg(kLogError, "drain_gpu: " + wait_err);
+        return false;
     }
+    return true;
 }
 
 bool D3D12DeviceContext::create_target_rtvs(SwapChainTarget* target, std::string& err_out) {
@@ -993,6 +1010,12 @@ bool D3D12DeviceContext::create_target(SwapChainTarget* target, void* native_hwn
     target->phys_h = std::max(1u, phys_h);
     target->dpi_scale = (dpi_scale > 0.0f) ? dpi_scale : 1.0f;
 
+    auto fail = [&](const std::string& msg) {
+        err_out = msg;
+        destroy_target_resources(target);
+        return false;
+    };
+
     DXGI_SWAP_CHAIN_DESC1 sc_desc{};
     sc_desc.Width = target->phys_w;
     sc_desc.Height = target->phys_h;
@@ -1006,28 +1029,30 @@ bool D3D12DeviceContext::create_target(SwapChainTarget* target, void* native_hwn
 
     Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
     HRESULT hr = dxgi_factory_->CreateSwapChainForComposition(cmd_queue_.Get(), &sc_desc, nullptr, &sc1);
-    if (FAILED(hr)) { err_out = hr_msg("CreateSwapChainForComposition", hr); return false; }
+    if (FAILED(hr)) return fail(hr_msg("CreateSwapChainForComposition", hr));
     hr = sc1.As(&target->swap_chain);
-    if (FAILED(hr)) { err_out = hr_msg("QueryInterface(IDXGISwapChain3)", hr); return false; }
+    if (FAILED(hr)) return fail(hr_msg("QueryInterface(IDXGISwapChain3)", hr));
 
     hr = dcomp_device_->CreateTargetForHwnd(hwnd, TRUE, &target->dcomp_target);
-    if (FAILED(hr)) { err_out = hr_msg("CreateTargetForHwnd", hr); return false; }
+    if (FAILED(hr)) return fail(hr_msg("CreateTargetForHwnd", hr));
     hr = dcomp_device_->CreateVisual(&target->dcomp_visual);
-    if (FAILED(hr)) { err_out = hr_msg("CreateVisual", hr); return false; }
+    if (FAILED(hr)) return fail(hr_msg("CreateVisual", hr));
     target->dcomp_visual->SetContent(target->swap_chain.Get());
     target->dcomp_target->SetRoot(target->dcomp_visual.Get());
     {
         std::string commit_err;
-        commit_composition_locked(true, "dcomp_device_->Commit() in create_target", commit_err);
+        if (!commit_composition_locked(true, "dcomp_device_->Commit() in create_target", commit_err)) {
+            return fail(commit_err);
+        }
     }
 
     D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
     rtv_desc.NumDescriptors = kFrameCount;
     rtv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     hr = device_->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&target->rtv_heap));
-    if (FAILED(hr)) { err_out = hr_msg("CreateDescriptorHeap(RTV)", hr); return false; }
+    if (FAILED(hr)) return fail(hr_msg("CreateDescriptorHeap(RTV)", hr));
     target->rtv_descriptor_size = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    if (!create_target_rtvs(target, err_out)) return false;
+    if (!create_target_rtvs(target, err_out)) return fail(err_out);
 
     CD3DX12_HEAP_PROPERTIES upload_heap(D3D12_HEAP_TYPE_UPLOAD);
     const uint32_t cb_size = align_up(static_cast<uint32_t>(sizeof(FrameConstants)), 256u);
@@ -1038,17 +1063,19 @@ bool D3D12DeviceContext::create_target(SwapChainTarget* target, void* native_hwn
     target->upload_bytes = 0;
     for (uint32_t i = 0; i < kFrameCount; ++i) {
         hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&target->allocators[i]));
-        if (FAILED(hr)) { err_out = hr_msg("CreateCommandAllocator", hr); return false; }
+        if (FAILED(hr)) return fail(hr_msg("CreateCommandAllocator", hr));
         hr = device_->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &cb_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&target->cb_upload[i]));
-        if (FAILED(hr)) { err_out = hr_msg("CreateCommittedResource(CB)", hr); return false; }
-        target->cb_upload[i]->Map(0, &none, reinterpret_cast<void**>(&target->cb_mapped[i]));
+        if (FAILED(hr)) return fail(hr_msg("CreateCommittedResource(CB)", hr));
+        hr = target->cb_upload[i]->Map(0, &none, reinterpret_cast<void**>(&target->cb_mapped[i]));
+        if (FAILED(hr)) return fail(hr_msg("Map(CB)", hr));
         target->fence_values[i] = 0;
     }
-    if (!create_instance_upload_buffers(target, kInitialInstancesPerFrame, err_out)) return false;
+    if (!create_instance_upload_buffers(target, kInitialInstancesPerFrame, err_out)) return fail(err_out);
 
     hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, target->allocators[0].Get(), pso_.Get(), IID_PPV_ARGS(&target->cmd_list));
-    if (FAILED(hr)) { err_out = hr_msg("CreateCommandList", hr); return false; }
-    target->cmd_list->Close();
+    if (FAILED(hr)) return fail(hr_msg("CreateCommandList", hr));
+    hr = target->cmd_list->Close();
+    if (FAILED(hr)) return fail(hr_msg("CommandList::Close in create_target", hr));
     target->dirty = true;
     return true;
 }
@@ -1064,7 +1091,10 @@ bool D3D12DeviceContext::resize_target(SwapChainTarget* target, uint32_t phys_w,
         return true;
     }
 
-    drain_gpu();
+    if (!drain_gpu()) {
+        err_out = "resize_target: GPU drain failed before ResizeBuffers";
+        return false;
+    }
 
     release_target_rtvs(target);
     HRESULT hr = target->swap_chain->ResizeBuffers(kFrameCount, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
@@ -1432,7 +1462,10 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
 
     uint32_t uploaded_start = 0;
     uint32_t uploaded_rows = 0;
-    record_atlas_upload_if_dirty(target->cmd_list.Get(), uploaded_start, uploaded_rows);
+    if (!record_atlas_upload_if_dirty(target->cmd_list.Get(), uploaded_start, uploaded_rows, err_out)) {
+        target->cmd_list->Close();
+        return device_lost_ ? WDE_ERR_DEVICE_LOST : WDE_ERR_D3D12;
+    }
 
     auto to_rt = CD3DX12_RESOURCE_BARRIER::Transition(target->back_buffers[frame_idx].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     target->cmd_list->ResourceBarrier(1, &to_rt);
@@ -1485,6 +1518,28 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     ID3D12CommandList* lists[] = { target->cmd_list.Get() };
     cmd_queue_->ExecuteCommandLists(1, lists);
 
+    // Signal immediately after ExecuteCommandLists and BEFORE Present so any
+    // submitted command list has a tracked completion fence even if Present fails.
+    const uint64_t sig = next_fence_value_++;
+    const HRESULT sig_hr = cmd_queue_->Signal(fence_.Get(), sig);
+    if (FAILED(sig_hr)) {
+        // Poison the context even on non-device-removal failures so the allocator
+        // and staging buffers cannot be reused while GPU work may still be running.
+        device_lost_ = true;
+        const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+            ? device_->GetDeviceRemovedReason() : sig_hr;
+        err_out = hr_msg("CommandQueue::Signal (context poisoned)", reason);
+        log_msg(kLogError, err_out);
+        return WDE_ERR_DEVICE_LOST;
+    }
+    target->fence_values[frame_idx] = sig;
+
+    if (uploaded_rows > 0) {
+        target->atlas_upload_count++;
+        target->last_atlas_rows = uploaded_rows;
+        atlas_.clear_dirty_range(uploaded_start, uploaded_rows);
+    }
+
     hr = target->swap_chain->Present(sync_interval, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         device_lost_ = true;
@@ -1495,35 +1550,12 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     }
     if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) { err_out = hr_msg("SwapChain::Present", hr); return WDE_ERR_D3D12; }
 
-    if (uploaded_rows > 0) {
-        target->atlas_upload_count++;
-        target->last_atlas_rows = uploaded_rows;
-        atlas_.clear_dirty_range(uploaded_start, uploaded_rows);
-    }
-
     composition_dirty_ = true;
     composition_pending_presents_++;
     if (composition_batch_depth_ == 0u) {
         std::string commit_err;
         commit_composition_locked(false, "dcomp_device_->Commit() after Present", commit_err);
     }
-
-    const uint64_t sig = next_fence_value_++;
-    const HRESULT sig_hr = cmd_queue_->Signal(fence_.Get(), sig);
-    if (FAILED(sig_hr)) {
-        if (sig_hr == DXGI_ERROR_DEVICE_REMOVED || sig_hr == DXGI_ERROR_DEVICE_RESET ||
-            (device_ && device_->GetDeviceRemovedReason() != S_OK)) {
-            device_lost_ = true;
-            const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : sig_hr;
-            err_out = hr_msg("CommandQueue::Signal (device lost)", reason);
-            log_msg(kLogError, err_out);
-            return WDE_ERR_DEVICE_LOST;
-        }
-        err_out = hr_msg("CommandQueue::Signal", sig_hr);
-        log_msg(kLogError, err_out);
-        return WDE_ERR_D3D12;
-    }
-    target->fence_values[frame_idx] = sig;
 
     target->dirty = false;
     target->present_count++;

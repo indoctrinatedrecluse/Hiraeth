@@ -89,23 +89,41 @@ try {
             throw "Refusing .hwidget with too many entries ($($zip.Entries.Count) > $maxEntries)"
         }
         $totalBytes = 0L
+        $seenEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $reservedRegex = '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$'
         foreach ($entry in $zip.Entries) {
-            $rel = $entry.FullName -replace '/', [System.IO.Path]::DirectorySeparatorChar
+            $rawName = $entry.FullName
+            if ($rawName -match ':') {
+                throw "Refusing .hwidget entry containing colon/ADS: $rawName"
+            }
+            $rel = $rawName -replace '/', [System.IO.Path]::DirectorySeparatorChar
             if ([string]::IsNullOrWhiteSpace($rel)) { continue }
-            if ([System.IO.Path]::IsPathRooted($rel) -or $rel -match '^[A-Za-z]:') {
-                throw "Refusing .hwidget entry with rooted path: $($entry.FullName)"
+            if ([System.IO.Path]::IsPathRooted($rel)) {
+                throw "Refusing .hwidget entry with rooted path: $rawName"
             }
             $segments = $rel -split '[\\/]'
-            if ($segments -contains '..') {
-                throw "Refusing .hwidget entry with path traversal: $($entry.FullName)"
+            foreach ($seg in $segments) {
+                if ([string]::IsNullOrEmpty($seg)) { continue }
+                if ($seg -eq '..' -or $seg -eq '.') {
+                    throw "Refusing .hwidget entry with path traversal segment: $rawName"
+                }
+                if ($seg -match '[. ]$') {
+                    throw "Refusing .hwidget entry with trailing dot/space: $rawName"
+                }
+                if ($seg -match $reservedRegex) {
+                    throw "Refusing .hwidget entry with reserved Windows device name: $rawName"
+                }
             }
             $targetPath = [System.IO.Path]::GetFullPath((Join-Path $stage $rel))
             if (-not $targetPath.StartsWith($stageFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw "Refusing .hwidget entry escaping staging directory: $($entry.FullName)"
+                throw "Refusing .hwidget entry escaping staging directory: $rawName"
             }
-            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
+            if ($rawName.EndsWith('/') -or $rawName.EndsWith('\')) {
                 New-Item -ItemType Directory -Path $targetPath -Force | Out-Null
                 continue
+            }
+            if (-not $seenEntries.Add($targetPath)) {
+                throw "Refusing .hwidget containing duplicate entry: $rawName"
             }
             $totalBytes += [int64]$entry.Length
             if ($totalBytes -gt $maxTotalBytes) {
@@ -113,7 +131,7 @@ try {
             }
             $parentDir = Split-Path -Parent $targetPath
             if ($parentDir) { New-Item -ItemType Directory -Path $parentDir -Force | Out-Null }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $false)
         }
     } finally {
         $zip.Dispose()

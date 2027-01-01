@@ -18,7 +18,7 @@ public:
 
     virtual bool initialize(uint32_t adapter_flags, LogRing* log, std::string& err_out) = 0;
     virtual void shutdown() = 0;
-    virtual void drain_gpu() = 0;
+    virtual bool drain_gpu() = 0;
 
     virtual uint32_t capabilities() const = 0;
     virtual bool is_device_lost() const = 0;

@@ -111,7 +111,7 @@ public:
 
     bool initialize(uint32_t adapter_flags, LogRing* log, std::string& err_out) override;
     void shutdown() override;
-    void drain_gpu() override;
+    bool drain_gpu() override;
 
     uint32_t capabilities() const override;
     bool is_device_lost() const override { return device_lost_; }
@@ -143,7 +143,7 @@ private:
     bool create_pipelines(std::string& err_out);
     bool create_atlas_gpu_resources(std::string& err_out);
     bool create_gpu_texture_for_entry(TextureEntry& entry, std::string& err_out);
-    void record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_start_row, uint32_t& out_rows);
+    bool record_atlas_upload_if_dirty(ID3D12GraphicsCommandList* cmd, uint32_t& out_start_row, uint32_t& out_rows, std::string& err_out);
     bool create_target_rtvs(SwapChainTarget* target, std::string& err_out);
     void release_target_rtvs(SwapChainTarget* target);
     bool create_instance_upload_buffers(SwapChainTarget* target, uint32_t capacity, std::string& err_out);
