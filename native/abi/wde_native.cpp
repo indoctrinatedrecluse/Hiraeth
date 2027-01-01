@@ -1170,6 +1170,9 @@ WDE_API void WDE_CALL wde_renderer_destroy(WidgetRenderer* ren) {
             v.erase(std::remove(v.begin(), v.end(), &ren->target), v.end());
             auto& rs = ren->host->renderers;
             rs.erase(std::remove(rs.begin(), rs.end(), ren), rs.end());
+            for (auto& e : ren->host->registry) {
+                if (e.renderer == ren) e.renderer = nullptr;
+            }
             ren->host->backend->destroy_target_resources(&ren->target);
         }
         delete ren;

@@ -149,8 +149,15 @@ fn render_clock_widget(
     let date_str: string = int_to_string(year as i64) + "-" + pad2(month) + "-" + pad2(day);
     let label: string = "HIRAETH CLOCK";
 
+    // Scale down 12h+seconds ("12:34:56 PM") so AM/PM stays beside the time without clipping.
+    let mut time_font: f64 = 36.0;
+    let mut time_y: f64 = 50.0;
+    if !use_24h && show_seconds {
+        time_font = 26.0;
+        time_y = 56.0;
+    }
     let _ = scene_text_utf8(scene, 138.0, 32.0, 11.0, 0.45, 0.78, 0.90, 0.90, label as *u8, label.length as i32);
-    let _ = scene_text_utf8(scene, 136.0, 50.0, 36.0, 0.95, 0.98, 1.00, 0.98, time_str as *u8, time_str.length as i32);
+    let _ = scene_text_utf8(scene, 136.0, time_y, time_font, 0.95, 0.98, 1.00, 0.98, time_str as *u8, time_str.length as i32);
     let _ = scene_text_utf8(scene, 138.0, 100.0, 14.0, 0.70, 0.80, 0.90, 0.85, date_str as *u8, date_str.length as i32);
 
     return scene_submit(scene, ren);

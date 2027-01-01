@@ -1129,6 +1129,13 @@ bool D3D12DeviceContext::resize_target(SwapChainTarget* target, uint32_t phys_w,
         return false;
     }
 
+    for (uint32_t i = 0; i < kFrameCount; ++i) {
+        if (!target->allocators[i] || !target->cb_upload[i] || !target->inst_upload[i]) {
+            err_out = "resize_target: allocator or upload buffers are not initialized";
+            return false;
+        }
+    }
+
     if (nw == target->phys_w && nh == target->phys_h &&
         std::fabs(ndpi - target->dpi_scale) < 0.001f) {
         target->last_scene.clear();
