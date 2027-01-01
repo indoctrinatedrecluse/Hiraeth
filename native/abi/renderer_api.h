@@ -31,6 +31,9 @@ extern "C" {
  *    and backend resources; caller handles created from that host become invalid immediately.
  *  - Device-loss recovery (wde_renderer_recover_device) rebuilds GPU resources in place; all
  *    WidgetHost*, WidgetWindow*, WidgetRenderer*, and WidgetScene* handles remain stable.
+ *  - Destroyed handles are void-returning; unresolved GPU synchronization during destroy/shutdown
+ *    is treated as a degraded failure path where affected GPU references are intentionally
+ *    abandoned and recorded via wde_last_error_utf8(nullptr, ...) and debugger output.
  *  - All mutating/rendering APIs must be called on the UI thread that created WidgetHost. */
 typedef struct WidgetHost     WidgetHost;
 typedef struct WidgetWindow   WidgetWindow;

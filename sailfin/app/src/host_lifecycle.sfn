@@ -148,6 +148,11 @@ fn host_session_start() -> HostSession ![io] {
         win_flags: 19,
         failed_rc: 0
     };
+    if (ptr_slot as i64) == 0 {
+        print.err("host_session_start: failed to allocate host pointer slot");
+        session.failed_rc = 2;
+        return session;
+    }
 
     if host_create(1, ptr_slot as **u8) != 0 {
         print.err("host_create failed: " + get_last_error(0 as *u8));
@@ -176,20 +181,20 @@ fn host_session_start() -> HostSession ![io] {
 }
 
 fn host_session_shutdown_ui(session: HostSession) {
-    if session.host != 0 as *u8 {
+    if (session.host as i64) != 0 {
         tray_shutdown(session.host);
         manager_destroy(session.host);
     }
 }
 
 fn host_session_destroy(session: HostSession) {
-    if session.scene != 0 as *u8 {
+    if (session.scene as i64) != 0 {
         scene_destroy(session.scene);
     }
-    if session.host != 0 as *u8 {
+    if (session.host as i64) != 0 {
         host_destroy(session.host);
     }
-    if session.ptr_slot != 0 as *u8 {
+    if (session.ptr_slot as i64) != 0 {
         free_bytes(session.ptr_slot);
     }
 }
@@ -210,6 +215,7 @@ struct RuntimeBuffers {
     uf_slot: *u8;
     samples: *u8;
     sample_cap: i32;
+    ok: boolean;
 }
 
 fn print_wait_stats(session: HostSession, bufs: RuntimeBuffers) ![io] {
@@ -221,7 +227,54 @@ fn print_wait_stats(session: HostSession, bufs: RuntimeBuffers) ![io] {
     print("Final wait stats: waits=" + int_to_string(fw_calls) + " wakes=" + int_to_string(fw_wakes) + " timeouts=" + int_to_string(fw_timeouts) + " waited_ms=" + int_to_string(fw_waited));
 }
 
-fn runtime_buffers_alloc() -> RuntimeBuffers {
+fn runtime_buffers_free(bufs: RuntimeBuffers) {
+    free_bytes(bufs.samples);
+    free_bytes(bufs.uf_slot);
+    free_bytes(bufs.ev_d); free_bytes(bufs.ev_c); free_bytes(bufs.ev_b); free_bytes(bufs.ev_a); free_bytes(bufs.ev_w); free_bytes(bufs.ev_k);
+    free_bytes(bufs.st_upl); free_bytes(bufs.st_gly); free_bytes(bufs.st_draw); free_bytes(bufs.st_pres);
+    free_bytes(bufs.nup_p); free_bytes(bufs.ndn_p); free_bytes(bufs.hbt_p); free_bytes(bufs.chg_p); free_bytes(bufs.bat_p);
+    free_bytes(bufs.rmt_p); free_bytes(bufs.rmu_p); free_bytes(bufs.rmp_p); free_bytes(bufs.cpu_p);
+    free_bytes(bufs.ms_p); free_bytes(bufs.sc_p); free_bytes(bufs.mn_p); free_bytes(bufs.hr_p); free_bytes(bufs.dy_p); free_bytes(bufs.mo_p); free_bytes(bufs.yr_p);
+}
+
+fn runtime_buffers_empty() -> RuntimeBuffers {
+    return RuntimeBuffers {
+        yr_p: 0 as *u8, mo_p: 0 as *u8, dy_p: 0 as *u8,
+        hr_p: 0 as *u8, mn_p: 0 as *u8, sc_p: 0 as *u8, ms_p: 0 as *u8,
+        cpu_p: 0 as *u8, rmp_p: 0 as *u8, rmu_p: 0 as *u8, rmt_p: 0 as *u8,
+        bat_p: 0 as *u8, chg_p: 0 as *u8, hbt_p: 0 as *u8,
+        ndn_p: 0 as *u8, nup_p: 0 as *u8,
+        st_pres: 0 as *u8, st_draw: 0 as *u8, st_gly: 0 as *u8, st_upl: 0 as *u8,
+        ev_k: 0 as *u8, ev_w: 0 as *u8,
+        ev_a: 0 as *u8, ev_b: 0 as *u8, ev_c: 0 as *u8, ev_d: 0 as *u8,
+        hs_pres: 0 as *u8, hs_commits: 0 as *u8, hs_coal: 0 as *u8,
+        hs_targets: 0 as *u8, hs_upload: 0 as *u8,
+        ws_waits: 0 as *u8, ws_wakes: 0 as *u8,
+        ws_timeouts: 0 as *u8, ws_waited: 0 as *u8,
+        uf_slot: 0 as *u8,
+        samples: 0 as *u8,
+        sample_cap: 0,
+        ok: false
+    };
+}
+
+fn runtime_buffers_complete(b: RuntimeBuffers) -> boolean {
+    return (b.yr_p as i64) != 0 && (b.mo_p as i64) != 0 && (b.dy_p as i64) != 0 &&
+           (b.hr_p as i64) != 0 && (b.mn_p as i64) != 0 && (b.sc_p as i64) != 0 && (b.ms_p as i64) != 0 &&
+           (b.cpu_p as i64) != 0 && (b.rmp_p as i64) != 0 && (b.rmu_p as i64) != 0 && (b.rmt_p as i64) != 0 &&
+           (b.bat_p as i64) != 0 && (b.chg_p as i64) != 0 && (b.hbt_p as i64) != 0 &&
+           (b.ndn_p as i64) != 0 && (b.nup_p as i64) != 0 &&
+           (b.st_pres as i64) != 0 && (b.st_draw as i64) != 0 && (b.st_gly as i64) != 0 && (b.st_upl as i64) != 0 &&
+           (b.ev_k as i64) != 0 && (b.ev_w as i64) != 0 &&
+           (b.ev_a as i64) != 0 && (b.ev_b as i64) != 0 && (b.ev_c as i64) != 0 && (b.ev_d as i64) != 0 &&
+           (b.hs_pres as i64) != 0 && (b.hs_commits as i64) != 0 && (b.hs_coal as i64) != 0 &&
+           (b.hs_targets as i64) != 0 && (b.hs_upload as i64) != 0 &&
+           (b.ws_waits as i64) != 0 && (b.ws_wakes as i64) != 0 &&
+           (b.ws_timeouts as i64) != 0 && (b.ws_waited as i64) != 0 &&
+           (b.uf_slot as i64) != 0 && (b.samples as i64) != 0;
+}
+
+fn runtime_buffers_alloc() -> RuntimeBuffers ![io] {
     let yr_p: *u8 = alloc_bytes(4); let mo_p: *u8 = alloc_bytes(4); let dy_p: *u8 = alloc_bytes(4);
     let hr_p: *u8 = alloc_bytes(4); let mn_p: *u8 = alloc_bytes(4); let sc_p: *u8 = alloc_bytes(4); let ms_p: *u8 = alloc_bytes(4);
     let cpu_p: *u8 = alloc_bytes(4); let rmp_p: *u8 = alloc_bytes(4); let rmu_p: *u8 = alloc_bytes(4); let rmt_p: *u8 = alloc_bytes(4);
@@ -239,14 +292,7 @@ fn runtime_buffers_alloc() -> RuntimeBuffers {
     // 24-sample CPU history ring buffer (u8 bytes 0..100).
     let sample_cap: i32 = 24;
     let samples: *u8 = alloc_bytes(sample_cap as usize);
-    let mut si: i32 = 0;
-    loop {
-        if si >= sample_cap { break; }
-        write_u8(samples, si, 10);
-        si = si + 1;
-    }
-
-    return RuntimeBuffers {
+    let bufs: RuntimeBuffers = RuntimeBuffers {
         yr_p: yr_p, mo_p: mo_p, dy_p: dy_p,
         hr_p: hr_p, mn_p: mn_p, sc_p: sc_p, ms_p: ms_p,
         cpu_p: cpu_p, rmp_p: rmp_p, rmu_p: rmu_p, rmt_p: rmt_p,
@@ -261,16 +307,20 @@ fn runtime_buffers_alloc() -> RuntimeBuffers {
         ws_timeouts: ws_timeouts, ws_waited: ws_waited,
         uf_slot: uf_slot,
         samples: samples,
-        sample_cap: sample_cap
+        sample_cap: sample_cap,
+        ok: true
     };
-}
+    if !runtime_buffers_complete(bufs) {
+        runtime_buffers_free(bufs);
+        print.err("runtime_buffers_alloc: allocation failed; partial buffers cleaned up");
+        return runtime_buffers_empty();
+    }
 
-fn runtime_buffers_free(bufs: RuntimeBuffers) {
-    free_bytes(bufs.samples);
-    free_bytes(bufs.uf_slot);
-    free_bytes(bufs.ev_d); free_bytes(bufs.ev_c); free_bytes(bufs.ev_b); free_bytes(bufs.ev_a); free_bytes(bufs.ev_w); free_bytes(bufs.ev_k);
-    free_bytes(bufs.st_upl); free_bytes(bufs.st_gly); free_bytes(bufs.st_draw); free_bytes(bufs.st_pres);
-    free_bytes(bufs.nup_p); free_bytes(bufs.ndn_p); free_bytes(bufs.hbt_p); free_bytes(bufs.chg_p); free_bytes(bufs.bat_p);
-    free_bytes(bufs.rmt_p); free_bytes(bufs.rmu_p); free_bytes(bufs.rmp_p); free_bytes(bufs.cpu_p);
-    free_bytes(bufs.ms_p); free_bytes(bufs.sc_p); free_bytes(bufs.mn_p); free_bytes(bufs.hr_p); free_bytes(bufs.dy_p); free_bytes(bufs.mo_p); free_bytes(bufs.yr_p);
+    let mut si: i32 = 0;
+    loop {
+        if si >= sample_cap { break; }
+        write_u8(samples, si, 10);
+        si = si + 1;
+    }
+    return bufs;
 }

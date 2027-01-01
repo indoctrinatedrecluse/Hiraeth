@@ -2333,6 +2333,15 @@ fn on_click(zone, x, y) {
               wde_registry_tick_and_render(life_host) == 1,
               "plugin reload sync preserves dead builtin entry and renders plugin");
 
+        check(wde_renderer_simulate_device_loss(life_host) == WDE_OK,
+              "lifecycle device loss simulated with registry active");
+        check(wde_renderer_recover_device(life_host) == WDE_OK,
+              "lifecycle device recovery succeeds for active registry targets");
+        check(wde_registry_tick_and_render(life_host) == 1,
+              "registry entries retain valid renderers across device recovery");
+        check(wde_manager_render(life_host) == WDE_OK,
+              "manager renders registry after device recovery");
+
         wde_host_destroy(life_host);
         std::filesystem::remove_all(life_root);
     }

@@ -262,6 +262,45 @@ bool check_guard_rejects(wde::D3D12DeviceContext& ctx, wde::SwapChainTarget& tar
     return rolled;
 }
 
+void append_u32le(std::vector<uint8_t>& v, uint32_t u) {
+    v.push_back(static_cast<uint8_t>(u & 0xFFu));
+    v.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+    v.push_back(static_cast<uint8_t>((u >> 16) & 0xFFu));
+    v.push_back(static_cast<uint8_t>((u >> 24) & 0xFFu));
+}
+
+void append_f32le(std::vector<uint8_t>& v, float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    append_u32le(v, bits);
+}
+
+std::vector<uint8_t> make_recovery_scene(uint32_t tex_id, const char* text) {
+    const uint32_t text_len = static_cast<uint32_t>(std::strlen(text));
+    const uint32_t padded_len = (text_len + 3u) & ~3u;
+    std::vector<uint8_t> v;
+    v.push_back('W'); v.push_back('D'); v.push_back('E'); v.push_back('2');
+    append_u32le(v, 2u);
+    append_u32le(v, 3u);
+
+    append_u32le(v, WDE_CMD_CLEAR);
+    append_f32le(v, 0.0f); append_f32le(v, 0.0f); append_f32le(v, 0.0f); append_f32le(v, 0.0f);
+
+    append_u32le(v, WDE_CMD_TEXT_UTF8);
+    append_f32le(v, 8.0f); append_f32le(v, 8.0f); append_f32le(v, 18.0f);
+    append_f32le(v, 1.0f); append_f32le(v, 1.0f); append_f32le(v, 1.0f); append_f32le(v, 1.0f);
+    append_u32le(v, text_len);
+    for (uint32_t i = 0; i < text_len; ++i) v.push_back(static_cast<uint8_t>(text[i]));
+    for (uint32_t i = text_len; i < padded_len; ++i) v.push_back(0);
+
+    append_u32le(v, WDE_CMD_IMAGE);
+    append_u32le(v, tex_id);
+    append_f32le(v, 20.0f); append_f32le(v, 20.0f); append_f32le(v, 32.0f); append_f32le(v, 32.0f);
+    append_f32le(v, 0.0f); append_f32le(v, 0.0f); append_f32le(v, 1.0f); append_f32le(v, 1.0f);
+    append_f32le(v, 1.0f); append_f32le(v, 1.0f); append_f32le(v, 1.0f); append_f32le(v, 1.0f);
+    return v;
+}
+
 }  // namespace
 
 int main() {
@@ -477,6 +516,23 @@ int main() {
             const bool pair_ok = create_test_target(ctx, hwnd, t1) && create_test_target(ctx, hwnd2, t2);
             check(pair_ok, "two recovery test targets created");
             if (pair_ok) {
+                const uint8_t tex_pixels[4 * 4 * 4] = {
+                    255, 0, 0, 255,  0, 255, 0, 255,  0, 0, 255, 255,  255, 255, 0, 255,
+                    255, 0, 255, 255,  0, 255, 255, 255,  255, 255, 255, 255,  32, 64, 96, 255,
+                    96, 32, 64, 255,  64, 96, 32, 255,  255, 128, 0, 255,  128, 0, 255, 255,
+                    0, 128, 255, 255,  64, 64, 64, 255,  192, 192, 192, 255,  16, 32, 48, 255,
+                };
+                err.clear();
+                check(ctx.upload_texture_rgba8(77, 4, 4, tex_pixels, sizeof(tex_pixels), err) &&
+                      ctx.texture_count() == 1,
+                      "texture uploaded before recovery retry");
+                const std::vector<uint8_t> recovery_scene = make_recovery_scene(77, "Recovery");
+                err.clear();
+                check(ctx.decode_scene(&t1, recovery_scene.data(),
+                                       static_cast<uint32_t>(recovery_scene.size()), err) &&
+                      ctx.cached_glyph_count() > 0,
+                      "scene text primes glyph atlas before recovery retry");
+
                 // Leave target 1 valid so it rebuilds first; corrupt target 2's HWND so rebuilding it fails.
                 t2.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
                 log.clear();
@@ -489,6 +545,12 @@ int main() {
                       "recovery failure rolls back the previously rebuilt first target");
                 check(!t2.swap_chain && !t2.back_buffers[0],
                       "recovery failure leaves the failed second target without resources");
+                check(ctx.texture_count() == 1 &&
+                      ctx.test_texture_cpu_copy_matches(77, tex_pixels, sizeof(tex_pixels)) &&
+                      ctx.test_texture_has_gpu_resources(77),
+                      "texture CPU copy and recreated GPU resources survive partial rebuild failure");
+                check(ctx.cached_glyph_count() == 0,
+                      "reinitialized device clears stale glyph atlas before resubmission");
 
                 t2.hwnd = hwnd2;
                 err.clear();
@@ -497,11 +559,35 @@ int main() {
                       "second recovery attempt succeeds after partial rebuild rollback");
                 check(t1.swap_chain && t1.back_buffers[0] && t2.swap_chain && t2.back_buffers[0],
                       "both targets are rebuilt after recovery retry");
+                check(t1.dcomp_target && t1.dcomp_visual && t1.rtv_heap && t1.cmd_list &&
+                      t1.allocators[0] && t1.allocators[1] && t1.cb_upload[0] && t1.inst_upload[0] &&
+                      t2.dcomp_target && t2.dcomp_visual && t2.rtv_heap && t2.cmd_list &&
+                      t2.allocators[0] && t2.allocators[1] && t2.cb_upload[0] && t2.inst_upload[0],
+                      "every original target is reconstructed with complete GPU resources");
+                check(ctx.texture_count() == 1 &&
+                      ctx.test_texture_cpu_copy_matches(77, tex_pixels, sizeof(tex_pixels)) &&
+                      ctx.test_texture_has_gpu_resources(77),
+                      "texture CPU copy and recreated GPU resources survive recovery retry");
+                check(ctx.cached_glyph_count() == 0,
+                      "glyph cache stays empty until scene resubmission after recovery");
                 check(!ctx.is_device_lost(), "recovery retry clears device-lost state");
                 err.clear();
                 check(ctx.present_target(&t1, 0, err) == WDE_OK &&
                       ctx.present_target(&t2, 0, err) == WDE_OK,
                       "both rebuilt targets present after recovery retry");
+                err.clear();
+                check(ctx.decode_scene(&t1, recovery_scene.data(),
+                                       static_cast<uint32_t>(recovery_scene.size()), err) &&
+                      ctx.cached_glyph_count() > 0,
+                      "scene resubmission repopulates glyph atlas after recovery retry");
+                err.clear();
+                check(ctx.present_target(&t1, 0, err) == WDE_OK &&
+                      t1.last_atlas_rows > 0 && t1.atlas_upload_count > 0 &&
+                      t1.last_draw_count > 0 && t1.last_clip_batches >= 2,
+                      "resubmitted text and texture scene presents after recovery retry");
+                err.clear();
+                check(ctx.destroy_texture(77, err),
+                      "recovery test texture destroyed cleanly");
                 check(ctx.drain_gpu() == wde::GpuSyncResult::kComplete,
                       "GPU drains before multi-target teardown");
                 ctx.destroy_target_resources(&t1);

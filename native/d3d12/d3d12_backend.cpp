@@ -1004,6 +1004,9 @@ GpuSyncResult D3D12DeviceContext::wait_for_fence(uint64_t value, std::string& er
     } else
 #endif
     {
+        // Clear any stale auto-reset signal (e.g. from a prior aborted wait) so the
+        // wait below only completes when this fence value is actually reached.
+        ResetEvent(fence_event_);
         hr = fence_->SetEventOnCompletion(value, fence_event_);
     }
     if (FAILED(hr)) {
@@ -1918,6 +1921,19 @@ int32_t D3D12DeviceContext::get_debug_error_count() const {
     }
     return errs;
 }
+
+#ifdef WDE_BACKEND_TESTING
+bool D3D12DeviceContext::test_texture_has_gpu_resources(uint32_t tex_id) const {
+    auto it = textures_.find(tex_id);
+    return it != textures_.end() && it->second.gpu_tex != nullptr;
+}
+
+bool D3D12DeviceContext::test_texture_cpu_copy_matches(uint32_t tex_id, const uint8_t* expected, size_t len) const {
+    auto it = textures_.find(tex_id);
+    if (it == textures_.end() || it->second.cpu_copy.size() != len) return false;
+    return len == 0 || std::memcmp(it->second.cpu_copy.data(), expected, len) == 0;
+}
+#endif
 
 GpuSyncResult D3D12DeviceContext::shutdown() {
     composition_batch_depth_ = 0;

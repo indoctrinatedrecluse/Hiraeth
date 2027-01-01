@@ -11,7 +11,9 @@ struct SwapChainTarget;
 
 // Result of a GPU synchronization primitive (fence wait or queue drain).
 // Only kDeviceLost proves that old-device GPU work has stopped; kSyncFailed
-// leaves completion unknown and callers must not perform ordinary teardown.
+// leaves completion unknown. On kSyncFailed, backends intentionally abandon
+// (leak) affected GPU references rather than release them while in-flight work
+// may still reference them; callers must treat shutdown/destroy as degraded.
 enum class GpuSyncResult {
     kComplete,        // Fence reached/drained; tracked GPU work is complete.
     kNotInitialized,  // No queue/fence/event exists, so no GPU work can be in flight.

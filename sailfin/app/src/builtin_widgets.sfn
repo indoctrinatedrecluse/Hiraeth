@@ -194,18 +194,18 @@ fn builtin_widgets_create(session: HostSession, bufs: RuntimeBuffers) -> Builtin
 }
 
 fn builtin_widgets_shutdown(w: BuiltinWidgets) {
-    if w.ren_dock != 0 as *u8 { renderer_destroy(w.ren_dock); }
-    if w.ren_pomo != 0 as *u8 { renderer_destroy(w.ren_pomo); }
-    if w.ren_spark != 0 as *u8 { renderer_destroy(w.ren_spark); }
-    if w.ren_status != 0 as *u8 { renderer_destroy(w.ren_status); }
-    if w.ren_sysmon != 0 as *u8 { renderer_destroy(w.ren_sysmon); }
-    if w.ren_clock != 0 as *u8 { renderer_destroy(w.ren_clock); }
-    if w.win_dock != 0 as *u8 { window_destroy(w.win_dock); }
-    if w.win_pomo != 0 as *u8 { window_destroy(w.win_pomo); }
-    if w.win_spark != 0 as *u8 { window_destroy(w.win_spark); }
-    if w.win_status != 0 as *u8 { window_destroy(w.win_status); }
-    if w.win_sysmon != 0 as *u8 { window_destroy(w.win_sysmon); }
-    if w.win_clock != 0 as *u8 { window_destroy(w.win_clock); }
+    if (w.ren_dock as i64) != 0 { renderer_destroy(w.ren_dock); }
+    if (w.ren_pomo as i64) != 0 { renderer_destroy(w.ren_pomo); }
+    if (w.ren_spark as i64) != 0 { renderer_destroy(w.ren_spark); }
+    if (w.ren_status as i64) != 0 { renderer_destroy(w.ren_status); }
+    if (w.ren_sysmon as i64) != 0 { renderer_destroy(w.ren_sysmon); }
+    if (w.ren_clock as i64) != 0 { renderer_destroy(w.ren_clock); }
+    if (w.win_dock as i64) != 0 { window_destroy(w.win_dock); }
+    if (w.win_pomo as i64) != 0 { window_destroy(w.win_pomo); }
+    if (w.win_spark as i64) != 0 { window_destroy(w.win_spark); }
+    if (w.win_status as i64) != 0 { window_destroy(w.win_status); }
+    if (w.win_sysmon as i64) != 0 { window_destroy(w.win_sysmon); }
+    if (w.win_clock as i64) != 0 { window_destroy(w.win_clock); }
 }
 
 fn builtin_widgets_render_initial(session: HostSession, w: BuiltinWidgets, bufs: RuntimeBuffers, disp_cpu: f64, disp_ram: f64, disp_bat: f64) {

@@ -81,6 +81,11 @@ fn main() -> i32 ![io] {
     }
 
     let bufs: RuntimeBuffers = runtime_buffers_alloc();
+    if !bufs.ok {
+        print.err("Failed to allocate runtime scratch buffers");
+        host_session_destroy(session);
+        return 23;
+    }
     let mut widgets: BuiltinWidgets = builtin_widgets_create(session, bufs);
     if widgets.failed_rc != 0 {
         builtin_widgets_shutdown(widgets);

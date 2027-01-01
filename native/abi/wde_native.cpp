@@ -237,6 +237,12 @@ void clear_error(WidgetHost* host) {
     if (host != nullptr) host->last_error.clear();
 }
 
+void record_gpu_sync_failure(WidgetHost* host, const char* message) {
+    set_error(host, message);
+    const std::string line = std::string(message) + "\n";
+    OutputDebugStringA(line.c_str());
+}
+
 bool check_ui_thread(WidgetHost* host) {
     if (host == nullptr) {
         set_error(nullptr, "WidgetHost handle is null");
@@ -575,7 +581,12 @@ WDE_API void WDE_CALL wde_host_destroy(WidgetHost* host) {
             wde_window_destroy(host->windows.back());
         }
         if (host->backend) {
-            host->backend->shutdown();
+            const wde::GpuSyncResult shutdown_result = host->backend->shutdown();
+            if (shutdown_result == wde::GpuSyncResult::kSyncFailed) {
+                record_gpu_sync_failure(
+                    host,
+                    "wde_host_destroy: degraded shutdown; GPU synchronization unresolved, resources abandoned without release");
+            }
         }
         delete host;
     } catch (...) {
@@ -887,7 +898,12 @@ WDE_API void WDE_CALL wde_window_destroy(WidgetWindow* win) {
     try {
         // Safe teardown even if caller forgot to destroy attached renderer first.
         if (win->attached_renderer != nullptr && win->host != nullptr && win->host->backend) {
-            win->host->backend->drain_gpu();
+            const wde::GpuSyncResult drain = win->host->backend->drain_gpu();
+            if (drain == wde::GpuSyncResult::kSyncFailed) {
+                record_gpu_sync_failure(
+                    win->host,
+                    "wde_window_destroy: GPU synchronization unresolved; attached target resources abandoned without release");
+            }
             auto& ts = win->host->targets;
             ts.erase(std::remove(ts.begin(), ts.end(), &win->attached_renderer->target), ts.end());
             win->host->backend->destroy_target_resources(&win->attached_renderer->target);
@@ -1165,7 +1181,12 @@ WDE_API void WDE_CALL wde_renderer_destroy(WidgetRenderer* ren) {
             ren->window->attached_renderer = nullptr;
         }
         if (ren->host != nullptr && ren->host->backend) {
-            ren->host->backend->drain_gpu();
+            const wde::GpuSyncResult drain = ren->host->backend->drain_gpu();
+            if (drain == wde::GpuSyncResult::kSyncFailed) {
+                record_gpu_sync_failure(
+                    ren->host,
+                    "wde_renderer_destroy: GPU synchronization unresolved; target resources abandoned without release");
+            }
             auto& v = ren->host->targets;
             v.erase(std::remove(v.begin(), v.end(), &ren->target), v.end());
             auto& rs = ren->host->renderers;
