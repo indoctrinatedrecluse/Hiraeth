@@ -879,6 +879,52 @@ fn on_click(zone, x, y) {
               bx == 777 && by == 888 && ben == 1,
               "state_store parses tail section beyond 64 KiB");
     }
+    // Corrupted / unsafe section IDs must not crash or pollute StateStore.
+    {
+        std::string corrupt = "not_a_section=123\n[widget.bad[id]]\nx=999\n[widget.good]\nx=42\ny=notanint\nopacity=99.0\n";
+        write_file(state_file, corrupt);
+        check(wde_state_load(host, reinterpret_cast<const uint8_t*>(state_file.c_str()),
+                             static_cast<uint32_t>(state_file.size())) == WDE_OK,
+              "wde_state_load survives corrupted/malformed state file");
+        int32_t gx = 0, gy = 0, gen = 0, gfl = 0; double gop = 0.0; uint32_t ggr = 0;
+        const char* bad_id = "bad[id]";
+        const char* good_id = "good";
+        check(wde_state_get_widget(host, reinterpret_cast<const uint8_t*>(bad_id), 7, &gx, &gy, &gen, &gfl, &gop, &ggr) != WDE_OK,
+              "state_store rejects unsafe section id on load");
+        check(wde_state_get_widget(host, reinterpret_cast<const uint8_t*>(good_id), 4, &gx, &gy, &gen, &gfl, &gop, &ggr) == WDE_OK &&
+              gx == 42 && gop <= 1.0,
+              "state_store parses valid entry and clamps opacity after corrupt entries");
+    }
+    // Scene decoder: malformed text utf8_len and oversized cmd_count must be rejected cleanly.
+    {
+        std::vector<uint8_t> bad_text(12 + 4 + 28 + 4, 0);
+        bad_text[0] = 'W'; bad_text[1] = 'D'; bad_text[2] = 'E'; bad_text[3] = '2';
+        bad_text[4] = 2; bad_text[8] = 1;
+        bad_text[12] = WDE_CMD_TEXT_UTF8;
+        // utf8_len = 0x7FFFFFFF at offset 12 + 4 + 28 = 44
+        bad_text[44] = 0xFF; bad_text[45] = 0xFF; bad_text[46] = 0xFF; bad_text[47] = 0x7F;
+        check(wde_renderer_submit_scene(ren, bad_text.data(), static_cast<uint32_t>(bad_text.size())) == WDE_ERR_INVALID_ARG,
+              "fuzz: malformed TEXT_UTF8 length rejected");
+
+        std::vector<uint8_t> bad_count(12, 0);
+        bad_count[0] = 'W'; bad_count[1] = 'D'; bad_count[2] = 'E'; bad_count[3] = '2';
+        bad_count[4] = 2;
+        bad_count[8] = 0xFF; bad_count[9] = 0x00; bad_count[10] = 0x00; bad_count[11] = 0x00;
+        check(wde_renderer_submit_scene(ren, bad_count.data(), static_cast<uint32_t>(bad_count.size())) == WDE_ERR_INVALID_ARG,
+              "fuzz: oversized cmd_count with empty body rejected");
+    }
+    // Script VM: unbounded recursion must hit call-depth limit cleanly without crashing.
+    {
+        wde::BehaviorProgram prog;
+        std::string serr;
+        check(wde::compile_behavior_script("fn recurse(n) { return recurse(n + 1) }\nfn on_load() { recurse(0) }\n", prog, serr),
+              "deep recursion script compiles");
+        wde::BehaviorContext ctx;
+        wde::PluginManifest pm;
+        wde::reset_behavior_context(ctx, &pm, nullptr);
+        check(!wde::run_behavior_handler(prog, ctx, "on_load", {}) && !ctx.last_error.empty(),
+              "deep recursion cleanly aborted by script VM limit");
+    }
     std::filesystem::remove(state_file);
 
     check(wde_window_clear_hit_zones(win) == WDE_OK &&

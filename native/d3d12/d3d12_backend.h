@@ -150,7 +150,7 @@ private:
     bool ensure_instance_capacity(SwapChainTarget* target, uint32_t needed, std::string& err_out);
     uint32_t upload_bytes_for_capacity(uint32_t capacity) const;
     bool commit_composition_locked(bool force, const char* op, std::string& err_out);
-    void wait_for_fence(uint64_t value);
+    bool wait_for_fence(uint64_t value, std::string& err_out);
     void log_msg(uint32_t level, const std::string& msg) const;
     uint32_t alloc_texture_slot();
     void free_texture_slot(uint32_t slot);

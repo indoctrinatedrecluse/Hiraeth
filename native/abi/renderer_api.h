@@ -21,7 +21,17 @@ extern "C" {
 
 #define WDE_ABI_VERSION 8u
 
-/* Opaque handles — C++ owns all native lifetimes, Win32 HWNDs, and COM interfaces. */
+/* Opaque handles — C++ owns all native lifetimes, Win32 HWNDs, and COM interfaces.
+ *
+ * Ownership & lifetime contract:
+ *  - WidgetHost owns windows, renderers, and swap-chain targets independently and tracks all of them.
+ *  - Calling wde_window_destroy(win) detaches and destroys GPU resources for any attached renderer,
+ *    leaving the WidgetRenderer* handle safe to pass to wde_renderer_destroy(ren) afterwards.
+ *  - Calling wde_host_destroy(host) destroys all remaining plugin windows, renderers, windows,
+ *    and backend resources; caller handles created from that host become invalid immediately.
+ *  - Device-loss recovery (wde_renderer_recover_device) rebuilds GPU resources in place; all
+ *    WidgetHost*, WidgetWindow*, WidgetRenderer*, and WidgetScene* handles remain stable.
+ *  - All mutating/rendering APIs must be called on the UI thread that created WidgetHost. */
 typedef struct WidgetHost     WidgetHost;
 typedef struct WidgetWindow   WidgetWindow;
 typedef struct WidgetRenderer WidgetRenderer;

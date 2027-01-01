@@ -897,13 +897,47 @@ int32_t D3D12DeviceContext::end_present_batch(std::string& err_out) {
     return WDE_OK;
 }
 
-void D3D12DeviceContext::wait_for_fence(uint64_t value) {
-    if (!fence_ || fence_event_ == nullptr || value == 0u) return;
-    if (fence_->GetCompletedValue() < value) {
-        if (SUCCEEDED(fence_->SetEventOnCompletion(value, fence_event_))) {
-            WaitForSingleObject(fence_event_, INFINITE);
-        }
+bool D3D12DeviceContext::wait_for_fence(uint64_t value, std::string& err_out) {
+    if (value == 0u) return true;
+    if (!fence_ || fence_event_ == nullptr) {
+        err_out = "wait_for_fence: fence or event handle is unavailable";
+        return false;
     }
+    const UINT64 completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        device_lost_ = true;
+        const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+        err_out = hr_msg("ID3D12Fence::GetCompletedValue (device lost)", reason);
+        log_msg(kLogError, err_out);
+        return false;
+    }
+    if (completed >= value) return true;
+
+    HRESULT hr = fence_->SetEventOnCompletion(value, fence_event_);
+    if (FAILED(hr)) {
+        if (device_ && device_->GetDeviceRemovedReason() != S_OK) {
+            device_lost_ = true;
+            err_out = hr_msg("SetEventOnCompletion (device lost)", device_->GetDeviceRemovedReason());
+        } else {
+            err_out = hr_msg("ID3D12Fence::SetEventOnCompletion", hr);
+        }
+        log_msg(kLogError, err_out);
+        return false;
+    }
+    const DWORD wait_rc = WaitForSingleObject(fence_event_, INFINITE);
+    if (wait_rc != WAIT_OBJECT_0) {
+        err_out = "WaitForSingleObject(fence_event_) failed (rc=" + std::to_string(wait_rc) + ")";
+        log_msg(kLogError, err_out);
+        return false;
+    }
+    if (fence_->GetCompletedValue() == UINT64_MAX) {
+        device_lost_ = true;
+        const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+        err_out = hr_msg("ID3D12Fence::GetCompletedValue after wait (device lost)", reason);
+        log_msg(kLogError, err_out);
+        return false;
+    }
+    return true;
 }
 
 void D3D12DeviceContext::drain_gpu() {
@@ -912,9 +946,22 @@ void D3D12DeviceContext::drain_gpu() {
         device_lost_ = true;
         return;
     }
+    if (fence_->GetCompletedValue() == UINT64_MAX) {
+        device_lost_ = true;
+        return;
+    }
     const uint64_t v = next_fence_value_++;
-    if (SUCCEEDED(cmd_queue_->Signal(fence_.Get(), v))) {
-        wait_for_fence(v);
+    const HRESULT hr = cmd_queue_->Signal(fence_.Get(), v);
+    if (FAILED(hr)) {
+        if (device_ && device_->GetDeviceRemovedReason() != S_OK) {
+            device_lost_ = true;
+        }
+        log_msg(kLogError, hr_msg("drain_gpu: CommandQueue::Signal failed", hr));
+        return;
+    }
+    std::string wait_err;
+    if (!wait_for_fence(v, wait_err)) {
+        log_msg(kLogError, "drain_gpu: " + wait_err);
     }
 }
 
@@ -1374,7 +1421,9 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
         err_out = "present_target: back buffer resources unavailable";
         return WDE_ERR_D3D12;
     }
-    wait_for_fence(target->fence_values[frame_idx]);
+    if (!wait_for_fence(target->fence_values[frame_idx], err_out)) {
+        return device_lost_ ? WDE_ERR_DEVICE_LOST : WDE_ERR_D3D12;
+    }
 
     HRESULT hr = target->allocators[frame_idx]->Reset();
     if (FAILED(hr)) { err_out = hr_msg("CommandAllocator::Reset", hr); return WDE_ERR_D3D12; }
@@ -1460,7 +1509,20 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     }
 
     const uint64_t sig = next_fence_value_++;
-    cmd_queue_->Signal(fence_.Get(), sig);
+    const HRESULT sig_hr = cmd_queue_->Signal(fence_.Get(), sig);
+    if (FAILED(sig_hr)) {
+        if (sig_hr == DXGI_ERROR_DEVICE_REMOVED || sig_hr == DXGI_ERROR_DEVICE_RESET ||
+            (device_ && device_->GetDeviceRemovedReason() != S_OK)) {
+            device_lost_ = true;
+            const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : sig_hr;
+            err_out = hr_msg("CommandQueue::Signal (device lost)", reason);
+            log_msg(kLogError, err_out);
+            return WDE_ERR_DEVICE_LOST;
+        }
+        err_out = hr_msg("CommandQueue::Signal", sig_hr);
+        log_msg(kLogError, err_out);
+        return WDE_ERR_D3D12;
+    }
     target->fence_values[frame_idx] = sig;
 
     target->dirty = false;
@@ -1478,9 +1540,19 @@ bool D3D12DeviceContext::recover_all_targets(uint32_t adapter_flags, const std::
         kv.second.upload_buf.Reset();
     }
     shutdown();
-    if (!initialize(adapter_flags, log_, err_out)) return false;
+    if (!initialize(adapter_flags, log_, err_out)) {
+        device_lost_ = true;
+        return false;
+    }
+    std::vector<SwapChainTarget*> rebuilt;
+    rebuilt.reserve(targets.size());
     for (auto* t : targets) {
-        if (!create_target(t, t->hwnd, t->phys_w, t->phys_h, t->dpi_scale, err_out)) return false;
+        if (!create_target(t, t->hwnd, t->phys_w, t->phys_h, t->dpi_scale, err_out)) {
+            // Roll back partially recreated targets so recovery remains safely retryable.
+            for (auto* r : rebuilt) destroy_target_resources(r);
+            device_lost_ = true;
+            return false;
+        }
         // The recreated atlas is empty; drop stale glyph quads so a present before
         // the next scene resubmission draws a clean frame instead of garbage UVs.
         t->pending_instances.clear();
@@ -1489,6 +1561,7 @@ bool D3D12DeviceContext::recover_all_targets(uint32_t adapter_flags, const std::
         t->last_draw_count = 0;
         t->last_clip_batches = 0;
         t->dirty = true;
+        rebuilt.push_back(t);
     }
     log_msg(kLogInfo, "D3D12 device recovery completed successfully");
     return true;

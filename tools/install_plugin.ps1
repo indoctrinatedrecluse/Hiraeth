@@ -79,7 +79,49 @@ $stage = Join-Path $stageRoot $id
 Copy-Item -LiteralPath $PackagePath -Destination $zipTmp -Force
 try {
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
-    Expand-Archive -LiteralPath $zipTmp -DestinationPath $stage -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stageFull = [System.IO.Path]::GetFullPath($stage).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $maxEntries = 128
+    $maxTotalBytes = 32L * 1024L * 1024L
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($zipTmp)
+    try {
+        if ($zip.Entries.Count -gt $maxEntries) {
+            throw "Refusing .hwidget with too many entries ($($zip.Entries.Count) > $maxEntries)"
+        }
+        $totalBytes = 0L
+        foreach ($entry in $zip.Entries) {
+            $rel = $entry.FullName -replace '/', [System.IO.Path]::DirectorySeparatorChar
+            if ([string]::IsNullOrWhiteSpace($rel)) { continue }
+            if ([System.IO.Path]::IsPathRooted($rel) -or $rel -match '^[A-Za-z]:') {
+                throw "Refusing .hwidget entry with rooted path: $($entry.FullName)"
+            }
+            $segments = $rel -split '[\\/]'
+            if ($segments -contains '..') {
+                throw "Refusing .hwidget entry with path traversal: $($entry.FullName)"
+            }
+            $targetPath = [System.IO.Path]::GetFullPath((Join-Path $stage $rel))
+            if (-not $targetPath.StartsWith($stageFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing .hwidget entry escaping staging directory: $($entry.FullName)"
+            }
+            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
+                New-Item -ItemType Directory -Path $targetPath -Force | Out-Null
+                continue
+            }
+            $totalBytes += [int64]$entry.Length
+            if ($totalBytes -gt $maxTotalBytes) {
+                throw "Refusing .hwidget exceeding maximum uncompressed size ($maxTotalBytes bytes)"
+            }
+            $parentDir = Split-Path -Parent $targetPath
+            if ($parentDir) { New-Item -ItemType Directory -Path $parentDir -Force | Out-Null }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    $reparse = Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint }
+    if ($reparse) {
+        throw "Refusing .hwidget containing reparse points/symlinks"
+    }
 } finally {
     if (Test-Path -LiteralPath $zipTmp) { Remove-Item -LiteralPath $zipTmp -Force }
 }

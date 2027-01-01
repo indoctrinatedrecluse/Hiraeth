@@ -325,6 +325,7 @@ fn main() -> i32 ![io] {
     let mut pomo_is_break: boolean = false;
     let mut pomo_total_sec: i32 = 1500;
     let mut pomo_remain_sec: i32 = 1500;
+    let mut pomo_end_ms: i64 = 0;
     rebuild_pomodoro_menu(win_pomo, pomo_running, pomo_is_break);
     if !assert_ok("renderer_attach(Pomodoro)", renderer_attach(host, win_pomo, ptr_slot as **u8), host) { return 13; }
     let ren_pomo: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
@@ -615,13 +616,25 @@ fn main() -> i32 ![io] {
                     let _ = state_save(host, state_path as *u8, state_path.length as i32);
                     last_sec = -1;
                 } else if (kind == 13 || kind == 16) && wid == id_pomo_win {
+                    let pomo_now_ms: i64 = sys_monotonic_ms();
                     if ea == 8001 || ea == 8101 {
-                        pomo_running = !pomo_running;
+                        if !pomo_running {
+                            pomo_running = true;
+                            pomo_end_ms = pomo_now_ms + ((pomo_remain_sec as i64) * 1000);
+                        } else {
+                            let mut rem_ms: i64 = pomo_end_ms - pomo_now_ms;
+                            if rem_ms < 0 { rem_ms = 0; }
+                            pomo_remain_sec = ((rem_ms + 999) / 1000) as i32;
+                            pomo_running = false;
+                            pomo_end_ms = 0;
+                        }
                     } else if ea == 8002 || ea == 8102 {
                         pomo_running = false;
+                        pomo_end_ms = 0;
                         pomo_remain_sec = pomo_total_sec;
                     } else if ea == 8003 || ea == 8103 {
                         pomo_running = false;
+                        pomo_end_ms = 0;
                         pomo_is_break = !pomo_is_break;
                         if pomo_is_break { pomo_total_sec = 300; } else { pomo_total_sec = 1500; }
                         pomo_remain_sec = pomo_total_sec;
@@ -709,15 +722,16 @@ fn main() -> i32 ![io] {
                     sample_head = (sample_head + 1) % sample_cap;
 
                     if pomo_running {
-                        if pomo_remain_sec > 0 {
-                            pomo_remain_sec = pomo_remain_sec - 1;
-                        }
-                        if pomo_remain_sec <= 0 {
-                            // Auto-toggle Focus <-> Break when the countdown reaches zero.
+                        let mut rem_ms: i64 = pomo_end_ms - now_ms;
+                        if rem_ms < 0 { rem_ms = 0; }
+                        pomo_remain_sec = ((rem_ms + 999) / 1000) as i32;
+                        if rem_ms <= 0 {
+                            // Auto-toggle Focus <-> Break when the monotonic deadline is reached.
                             pomo_is_break = !pomo_is_break;
                             if pomo_is_break { pomo_total_sec = 300; } else { pomo_total_sec = 1500; }
                             pomo_remain_sec = pomo_total_sec;
                             pomo_running = false;
+                            pomo_end_ms = 0;
                             rebuild_pomodoro_menu(win_pomo, pomo_running, pomo_is_break);
                         }
                         let _ = render_pomodoro_widget(scene, ren_pomo, pomo_remain_sec, pomo_total_sec, pomo_running, pomo_is_break);

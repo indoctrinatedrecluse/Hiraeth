@@ -1,5 +1,6 @@
 #include "plugin_runtime.h"
 #include "../abi/renderer_api.h"
+#include "../providers/sys_metrics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -97,15 +98,10 @@ std::filesystem::path fs_path_from_utf8(const std::string& s) {
 
 bool read_script_file(const std::string& path_utf8, std::string& out) {
     out.clear();
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(fs_path_from_utf8(path_utf8), ec);
-    if (ec || sz > kMaxScriptBytes) return false;
-    std::ifstream f(fs_path_from_utf8(path_utf8), std::ios::binary);
-    if (!f) return false;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    out = ss.str();
-    return out.size() <= kMaxScriptBytes;
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (!GetFileAttributesExW(utf8_to_wide(path_utf8).c_str(), GetFileExInfoStandard, &attr)) return false;
+    if ((attr.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) return false;
+    return sys_read_file_all_utf8(path_utf8, out, kMaxScriptBytes);
 }
 
 BehaviorData to_behavior_data(const PluginSceneData& d) {
@@ -194,6 +190,8 @@ int32_t PluginManager::scan_directory(const std::string& dir_utf8, std::string& 
     std::vector<std::string> sub_dirs;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        // Skip symlinks/junctions so plugin discovery cannot escape PluginsDir.
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
         std::wstring dname(fd.cFileName);
         if (dname == L"." || dname == L"..") continue;
         sub_dirs.push_back(dir_utf8 + "\\" + wide_to_utf8(dname));
