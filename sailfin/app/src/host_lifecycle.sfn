@@ -236,6 +236,15 @@ fn runtime_tracker_read_i64(tracker: *u8, off: i32) -> i64 {
     return sailfin_intrinsic_pointer_read_i64(tracker + off);
 }
 
+fn runtime_tracker_write_i32(tracker: *u8, off: i32, val: i32) {
+    let slot: *i32 = (tracker + off) as *i32;
+    *slot = val;
+}
+
+fn runtime_tracker_read_i32(tracker: *u8, off: i32) -> i32 {
+    return sailfin_intrinsic_pointer_read_i32(tracker + off);
+}
+
 fn runtime_tracker_zero(tracker: *u8) {
     let mut i: i32 = 0;
     loop {
@@ -245,16 +254,20 @@ fn runtime_tracker_zero(tracker: *u8) {
     }
 }
 
-// Test-only allocation tracker layout:
-//   [0] alloc count, [8] matched free count, [16] mismatches,
-//   [32 + index*8] live pointer for allocation slot index (0..36).
+// Test-only allocation tracker layout (512 bytes):
+//   [0] alloc count, [8] matched free count, [16] mismatches, [24] injected faults,
+//   [32 + index*8] live pointer, [328 + index*4] per-slot allocation count (0..36).
 fn runtime_buffers_alloc_tracked(size: usize, index: i32, fail_at: i32, tracker: *u8) -> *u8 {
     if index == fail_at {
+        if (tracker as i64) != 0 {
+            runtime_tracker_write_i64(tracker, 24, runtime_tracker_read_i64(tracker, 24) + 1);
+        }
         return 0 as *u8;
     }
     let p: *u8 = alloc_bytes(size);
     if (tracker as i64) != 0 && (p as i64) != 0 {
         runtime_tracker_write_i64(tracker, 32 + index * 8, p as i64);
+        runtime_tracker_write_i32(tracker, 328 + index * 4, runtime_tracker_read_i32(tracker, 328 + index * 4) + 1);
         runtime_tracker_write_i64(tracker, 0, runtime_tracker_read_i64(tracker, 0) + 1);
     }
     return p;
@@ -277,6 +290,15 @@ fn runtime_buffers_free_tracked(ptr: *u8, index: i32, tracker: *u8) {
 fn runtime_buffers_free_impl(bufs: RuntimeBuffers, tracker: *u8) {
     runtime_buffers_free_tracked(bufs.samples, 36, tracker);
     runtime_buffers_free_tracked(bufs.uf_slot, 35, tracker);
+    runtime_buffers_free_tracked(bufs.ws_waited, 34, tracker);
+    runtime_buffers_free_tracked(bufs.ws_timeouts, 33, tracker);
+    runtime_buffers_free_tracked(bufs.ws_wakes, 32, tracker);
+    runtime_buffers_free_tracked(bufs.ws_waits, 31, tracker);
+    runtime_buffers_free_tracked(bufs.hs_upload, 30, tracker);
+    runtime_buffers_free_tracked(bufs.hs_targets, 29, tracker);
+    runtime_buffers_free_tracked(bufs.hs_coal, 28, tracker);
+    runtime_buffers_free_tracked(bufs.hs_commits, 27, tracker);
+    runtime_buffers_free_tracked(bufs.hs_pres, 26, tracker);
     runtime_buffers_free_tracked(bufs.ev_d, 25, tracker);
     runtime_buffers_free_tracked(bufs.ev_c, 24, tracker);
     runtime_buffers_free_tracked(bufs.ev_b, 23, tracker);
@@ -303,15 +325,6 @@ fn runtime_buffers_free_impl(bufs: RuntimeBuffers, tracker: *u8) {
     runtime_buffers_free_tracked(bufs.dy_p, 2, tracker);
     runtime_buffers_free_tracked(bufs.mo_p, 1, tracker);
     runtime_buffers_free_tracked(bufs.yr_p, 0, tracker);
-    runtime_buffers_free_tracked(bufs.hs_upload, 30, tracker);
-    runtime_buffers_free_tracked(bufs.hs_targets, 29, tracker);
-    runtime_buffers_free_tracked(bufs.hs_coal, 28, tracker);
-    runtime_buffers_free_tracked(bufs.hs_commits, 27, tracker);
-    runtime_buffers_free_tracked(bufs.hs_pres, 26, tracker);
-    runtime_buffers_free_tracked(bufs.ws_waited, 34, tracker);
-    runtime_buffers_free_tracked(bufs.ws_timeouts, 33, tracker);
-    runtime_buffers_free_tracked(bufs.ws_wakes, 32, tracker);
-    runtime_buffers_free_tracked(bufs.ws_waits, 31, tracker);
 }
 
 fn runtime_buffers_free(bufs: RuntimeBuffers) {
@@ -453,6 +466,23 @@ fn runtime_tracker_balanced(tracker: *u8, expected: i64) -> boolean {
     return true;
 }
 
+fn runtime_tracker_slots_match(tracker: *u8, fail_at: i32) -> boolean {
+    let mut i: i32 = 0;
+    loop {
+        if i >= 37 { break; }
+        let count: i32 = runtime_tracker_read_i32(tracker, 328 + i * 4);
+        if i == fail_at {
+            if count != 0 {
+                return false;
+            }
+        } else if count != 1 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 fn runtime_buffers_cleanup_self_test() -> boolean {
     let tracker: *u8 = alloc_bytes(512);
     if (tracker as i64) == 0 {
@@ -462,7 +492,8 @@ fn runtime_buffers_cleanup_self_test() -> boolean {
 
     runtime_tracker_zero(tracker);
     let normal: RuntimeBuffers = runtime_buffers_alloc_impl(-1, tracker);
-    if !normal.ok || runtime_tracker_read_i64(tracker, 0) != 37 {
+    if !normal.ok || runtime_tracker_read_i64(tracker, 0) != 37 ||
+       runtime_tracker_read_i64(tracker, 24) != 0 || !runtime_tracker_slots_match(tracker, -1) {
         ok = false;
     }
     runtime_buffers_free_impl(normal, tracker);
@@ -475,7 +506,8 @@ fn runtime_buffers_cleanup_self_test() -> boolean {
         if fail_at >= 37 { break; }
         runtime_tracker_zero(tracker);
         let partial: RuntimeBuffers = runtime_buffers_alloc_impl(fail_at, tracker);
-        if partial.ok || runtime_tracker_read_i64(tracker, 0) != 36 {
+        if partial.ok || runtime_tracker_read_i64(tracker, 0) != 36 ||
+           runtime_tracker_read_i64(tracker, 24) != 1 || !runtime_tracker_slots_match(tracker, fail_at) {
             ok = false;
         }
         if !runtime_tracker_balanced(tracker, 36) {
