@@ -36,29 +36,29 @@ import { configure_pomodoro_hit_zones, render_pomodoro_widget } from "./widgets/
 import { configure_dock_hit_zones, render_dock_widget } from "./widgets/dock";
 
 struct BuiltinWidgets {
-    win_clock: *u8;
-    ren_clock: *u8;
-    id_clock_win: i64;
-    clock_24h: boolean;
-    clock_secs: boolean;
-    win_sysmon: *u8;
-    ren_sysmon: *u8;
-    win_status: *u8;
-    ren_status: *u8;
-    win_spark: *u8;
-    ren_spark: *u8;
-    win_pomo: *u8;
-    ren_pomo: *u8;
-    id_pomo_win: i64;
-    pomo_running: boolean;
-    pomo_is_break: boolean;
-    pomo_total_sec: i32;
-    pomo_remain_sec: i32;
-    pomo_end_ms: i64;
-    win_dock: *u8;
-    ren_dock: *u8;
-    id_dock_win: i64;
-    failed_rc: i32;
+    mut win_clock: *u8;
+    mut ren_clock: *u8;
+    mut id_clock_win: i64;
+    mut clock_24h: boolean;
+    mut clock_secs: boolean;
+    mut win_sysmon: *u8;
+    mut ren_sysmon: *u8;
+    mut win_status: *u8;
+    mut ren_status: *u8;
+    mut win_spark: *u8;
+    mut ren_spark: *u8;
+    mut win_pomo: *u8;
+    mut ren_pomo: *u8;
+    mut id_pomo_win: i64;
+    mut pomo_running: boolean;
+    mut pomo_is_break: boolean;
+    mut pomo_total_sec: i32;
+    mut pomo_remain_sec: i32;
+    mut pomo_end_ms: i64;
+    mut win_dock: *u8;
+    mut ren_dock: *u8;
+    mut id_dock_win: i64;
+    mut failed_rc: i32;
 }
 
 fn rebuild_clock_menu(win: *u8, use_24h: boolean, show_seconds: boolean) {

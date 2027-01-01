@@ -596,6 +596,52 @@ int main() {
         }
     }
 
+    // Recovery initialization failure: forced pipeline/atlas initialization failures
+    // leave the backend unavailable, then a healthy retry reconstructs and presents.
+    {
+        wde::SwapChainTarget t;
+        if (create_test_target(ctx, hwnd, t)) {
+            const wde::D3D12DeviceContext::TestInitFault init_faults[] = {
+                wde::D3D12DeviceContext::TestInitFault::kPipelines,
+                wde::D3D12DeviceContext::TestInitFault::kAtlasResources,
+            };
+            const char* init_labels[] = { "pipeline", "atlas resource" };
+            for (size_t i = 0; i < 2; ++i) {
+                ctx.mark_device_lost();
+                ctx.set_test_init_fault(init_faults[i]);
+                log.clear();
+                err.clear();
+                std::vector<wde::SwapChainTarget*> one{ &t };
+                bool rec = ctx.recover_all_targets(WDE_ADAPTER_FORCE_WARP, one, err);
+                const std::string label = init_labels[i];
+                check(!rec && err.find("injected") != std::string::npos,
+                      ("recovery fails when " + label + " initialization is forced to fail").c_str());
+                check(ctx.is_device_lost(),
+                      ("failed initialization leaves backend device-lost for " + label).c_str());
+                check(!t.swap_chain && !t.back_buffers[0] && !t.rtv_heap && !t.cmd_list,
+                      ("failed initialization leaves target without GPU resources for " + label).c_str());
+                check(log_contains(log, wde::kLogError, "injected"),
+                      ("failed initialization records error log for " + label).c_str());
+                err.clear();
+                check(ctx.present_target(&t, 0, err) == WDE_ERR_DEVICE_LOST,
+                      ("failed initialization blocks presentation for " + label).c_str());
+                ctx.set_test_init_fault(wde::D3D12DeviceContext::TestInitFault::kNone);
+                err.clear();
+                rec = ctx.recover_all_targets(WDE_ADAPTER_FORCE_WARP, one, err);
+                check(rec && err.empty(),
+                      ("recovery retry succeeds after " + label + " initialization failure").c_str());
+                check(!ctx.is_device_lost() && t.swap_chain && t.back_buffers[0] && t.rtv_heap && t.cmd_list,
+                      ("retry reconstructs target after " + label + " initialization failure").c_str());
+                err.clear();
+                check(ctx.present_target(&t, 0, err) == WDE_OK,
+                      ("presentation succeeds after " + label + " initialization retry").c_str());
+            }
+            check(ctx.drain_gpu() == wde::GpuSyncResult::kComplete,
+                  "GPU drains before initialization-failure test teardown");
+            ctx.destroy_target_resources(&t);
+        }
+    }
+
     // Recovery drain handling: uninitialized vs confirmed-lost states.
     ctx.shutdown();
     log.clear();

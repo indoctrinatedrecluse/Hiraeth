@@ -33,7 +33,9 @@ extern "C" {
  *    WidgetHost*, WidgetWindow*, WidgetRenderer*, and WidgetScene* handles remain stable.
  *  - Destroyed handles are void-returning; unresolved GPU synchronization during destroy/shutdown
  *    is treated as a degraded failure path where affected GPU references are intentionally
- *    abandoned and recorded via wde_last_error_utf8(nullptr, ...) and debugger output.
+ *    abandoned. The diagnostic is recorded via wde_last_error_utf8(nullptr, ...) and debugger
+ *    output. After wde_host_destroy(host), the host's log ring is no longer queryable; drain
+ *    wde_host_pop_log_utf8 before destruction if host-scoped history is required.
  *  - All mutating/rendering APIs must be called on the UI thread that created WidgetHost. */
 typedef struct WidgetHost     WidgetHost;
 typedef struct WidgetWindow   WidgetWindow;
@@ -201,6 +203,8 @@ WDE_API int32_t  WDE_CALL wde_host_pop_log_utf8(WidgetHost* host, uint32_t* out_
 WDE_API int32_t  WDE_CALL wde_host_reset_all_click_through(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_host_request_quit(WidgetHost* host);
 WDE_API int32_t  WDE_CALL wde_last_error_utf8(WidgetHost* host, uint8_t* buf, uint32_t cap, uint32_t* out_len);
+/* Destroys the host and all remaining child resources. Degraded shutdown is observable only via
+ * wde_last_error_utf8(nullptr, ...) and debugger output after return; host log ring is gone. */
 WDE_API void     WDE_CALL wde_host_destroy(WidgetHost* host);
 
 /* Window management (UI thread). */

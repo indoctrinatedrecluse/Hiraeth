@@ -26,18 +26,18 @@ import {
 } from "./builtin_widgets";
 
 struct SchedulerState {
-    anim_active: boolean;
-    last_anim_ms: i64;
-    target_cpu: f64;
-    target_ram: f64;
-    target_bat: f64;
-    disp_cpu: f64;
-    disp_ram: f64;
-    disp_bat: f64;
-    sample_head: i32;
-    running: boolean;
-    last_sec: i32;
-    next_tick_ms: i64;
+    mut anim_active: boolean;
+    mut last_anim_ms: i64;
+    mut target_cpu: f64;
+    mut target_ram: f64;
+    mut target_bat: f64;
+    mut disp_cpu: f64;
+    mut disp_ram: f64;
+    mut disp_bat: f64;
+    mut sample_head: i32;
+    mut running: boolean;
+    mut last_sec: i32;
+    mut next_tick_ms: i64;
 }
 
 fn scheduler_init(bufs: RuntimeBuffers) -> SchedulerState {

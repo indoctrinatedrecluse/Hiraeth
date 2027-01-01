@@ -29,14 +29,14 @@ extern fn sfn_str_from_byte(b: i64) -> *u8;
 extern fn sfn_str_read_byte(s: *u8, idx: i64) -> i64;
 
 struct HostSession {
-    host: *u8;
-    scene: *u8;
+    mut host: *u8;
+    mut scene: *u8;
     ptr_slot: *u8;
-    adapter: string;
-    state_path: string;
-    state_writable: boolean;
+    mut adapter: string;
+    mut state_path: string;
+    mut state_writable: boolean;
     win_flags: i32;
-    failed_rc: i32;
+    mut failed_rc: i32;
 }
 
 fn buf_to_string(buf: *u8, len: i32) -> string {

@@ -420,7 +420,21 @@ bool D3D12DeviceContext::initialize(uint32_t adapter_flags, LogRing* log, std::s
     }
 
     if (!atlas_.initialize(err_out)) return false;
+#ifdef WDE_BACKEND_TESTING
+    if (test_init_fault_ == TestInitFault::kPipelines) {
+        err_out = "initialize: injected pipeline initialization failure";
+        log_msg(kLogError, err_out);
+        return false;
+    }
+#endif
     if (!create_pipelines(err_out)) return false;
+#ifdef WDE_BACKEND_TESTING
+    if (test_init_fault_ == TestInitFault::kAtlasResources) {
+        err_out = "initialize: injected atlas resource initialization failure";
+        log_msg(kLogError, err_out);
+        return false;
+    }
+#endif
     if (!create_atlas_gpu_resources(err_out)) return false;
 
     // Recreate any retained user textures after device recovery.

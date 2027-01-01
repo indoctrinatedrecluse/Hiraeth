@@ -141,7 +141,9 @@ public:
 
 #ifdef WDE_BACKEND_TESTING
     enum class TestSyncFault { kNone, kSignal, kSetEventOnCompletion, kWait };
+    enum class TestInitFault { kNone, kPipelines, kAtlasResources };
     void set_test_sync_fault(TestSyncFault fault) { test_sync_fault_ = fault; }
+    void set_test_init_fault(TestInitFault fault) { test_init_fault_ = fault; }
     bool test_texture_has_gpu_resources(uint32_t tex_id) const;
     bool test_texture_cpu_copy_matches(uint32_t tex_id, const uint8_t* expected, size_t len) const;
 #endif
@@ -175,6 +177,7 @@ private:
     bool is_warp_ = false;
 #ifdef WDE_BACKEND_TESTING
     TestSyncFault test_sync_fault_ = TestSyncFault::kNone;
+    TestInitFault test_init_fault_ = TestInitFault::kNone;
 #endif
     std::string adapter_name_;
 
