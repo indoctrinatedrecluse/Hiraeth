@@ -10,228 +10,47 @@
 
 import { int_to_string } from "sfn/strings";
 import {
-    alloc_bytes,
-    free_bytes,
     abi_version,
-    host_create,
-    host_query_caps,
     host_pump_messages,
-    host_wait_for_work,
-    host_get_wait_stats,
     host_begin_present_batch,
     host_end_present_batch,
-    host_get_render_stats,
-    host_get_adapter_name_utf8,
-    host_get_debug_error_count,
-    host_pop_log_utf8,
-    last_error_utf8,
-    host_destroy,
-    window_create,
-    window_get_id,
-    window_get_dpi_percent,
-    window_set_backdrop,
-    window_set_snap_enabled,
-    window_clear_menu_items,
-    window_add_menu_item,
-    host_poll_event,
-    window_destroy,
-    renderer_attach,
-    renderer_present,
-    renderer_get_stats,
-    renderer_simulate_device_loss,
-    renderer_recover_device,
-    renderer_destroy,
-    scene_create,
-    scene_destroy,
-    sys_get_local_time,
-    sys_get_metrics,
-    sys_get_battery,
-    sys_get_network_kbps,
-    sys_is_dark_mode,
-    sys_open_shell_utf8,
     sys_acquire_single_instance,
     sys_monotonic_ms,
-    sys_get_arg_count,
-    sys_get_arg_utf8,
-    sys_get_exe_dir_utf8,
-    sys_get_state_path_utf8,
-    plugins_count,
-    plugins_min_refresh_ms,
-    plugin_get_info_utf8,
-    plugin_get_denied_count,
-    plugin_check_hot_reload,
-    tray_init,
-    tray_shutdown,
-    state_load,
-    state_save,
-    state_get_user_flags,
-    state_set_user_flags,
-    registry_register_builtin,
     registry_sync_plugins,
     registry_count,
     registry_tick_and_render,
-    registry_handle_window_event,
+    tray_init,
     manager_create,
     manager_set_visible,
-    manager_is_visible,
-    manager_render,
-    manager_handle_zone_click,
-    manager_destroy
+    state_save
 } from "./native_abi";
-import { anim_lerp_step, anim_is_settled } from "./anim";
-import { render_clock_widget } from "./widgets/clock";
-import { render_sysmon_widget } from "./widgets/sysmon";
-import { render_status_widget } from "./widgets/status";
-import { render_sparkline_widget } from "./widgets/sparkline";
-import { configure_pomodoro_hit_zones, render_pomodoro_widget } from "./widgets/pomodoro";
-import { configure_dock_hit_zones, render_dock_widget } from "./widgets/dock";
-
-extern fn sfn_str_from_byte(b: i64) -> *u8;
-extern fn sfn_str_read_byte(s: *u8, idx: i64) -> i64;
-
-fn buf_to_string(buf: *u8, len: i32) -> string {
-    let mut out: string = "";
-    let mut i: i32 = 0;
-    loop {
-        if i >= len { break; }
-        let b: i64 = sfn_str_read_byte(buf, i as i64);
-        if b == 0 { break; }
-        out = out + (sfn_str_from_byte(b) as string);
-        i = i + 1;
-    }
-    return out;
-}
-
-fn write_u8(base: *u8, idx: i32, val: u8) {
-    let slot: *u8 = base + idx;
-    *slot = val;
-}
-
-fn get_last_error(host: *u8) -> string {
-    let buf: *u8 = alloc_bytes(512);
-    let len_slot: *u8 = alloc_bytes(4);
-    let _ = last_error_utf8(host, buf, 512, len_slot as *i32);
-    let msg: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
-    free_bytes(len_slot); free_bytes(buf);
-    return msg;
-}
-
-fn get_adapter_name(host: *u8) -> string {
-    let buf: *u8 = alloc_bytes(256);
-    let len_slot: *u8 = alloc_bytes(4);
-    let _ = host_get_adapter_name_utf8(host, buf, 256, len_slot as *i32);
-    let name: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
-    free_bytes(len_slot); free_bytes(buf);
-    return name;
-}
-
-fn get_state_path() -> string {
-    let buf: *u8 = alloc_bytes(512);
-    let len_slot: *u8 = alloc_bytes(4);
-    let _ = sys_get_state_path_utf8(buf, 512, len_slot as *i32);
-    let path: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
-    free_bytes(len_slot); free_bytes(buf);
-    return path;
-}
-
-fn get_exe_dir() -> string {
-    let buf: *u8 = alloc_bytes(512);
-    let len_slot: *u8 = alloc_bytes(4);
-    let _ = sys_get_exe_dir_utf8(buf, 512, len_slot as *i32);
-    let dir: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
-    free_bytes(len_slot); free_bytes(buf);
-    return dir;
-}
-
-fn has_arg(target: string) -> boolean {
-    let argc: i32 = sys_get_arg_count();
-    let buf: *u8 = alloc_bytes(256);
-    let len_slot: *u8 = alloc_bytes(4);
-    let mut i: i32 = 1;
-    let mut found: boolean = false;
-    loop {
-        if i >= argc { break; }
-        if sys_get_arg_utf8(i, buf, 256, len_slot as *i32) == 0 {
-            if buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot)) == target {
-                found = true;
-                break;
-            }
-        }
-        i = i + 1;
-    }
-    free_bytes(len_slot); free_bytes(buf);
-    return found;
-}
-
-fn rebuild_clock_menu(win: *u8, use_24h: boolean, show_seconds: boolean) {
-    let _ = window_clear_menu_items(win);
-    let l1: string = "24-Hour Format";
-    let l2: string = "Show Seconds";
-    let mut c1: i32 = 0; if use_24h { c1 = 1; }
-    let mut c2: i32 = 0; if show_seconds { c2 = 1; }
-    let _ = window_add_menu_item(win, 7001, l1 as *u8, l1.length as i32, c1);
-    let _ = window_add_menu_item(win, 7002, l2 as *u8, l2.length as i32, c2);
-}
-
-fn rebuild_pomodoro_menu(win: *u8, running: boolean, is_break: boolean) {
-    let _ = window_clear_menu_items(win);
-    let mut l1: string = "Start Timer";
-    let mut c1: i32 = 0;
-    if running { l1 = "Pause Timer"; c1 = 1; }
-    let l2: string = "Reset Timer";
-    let l3: string = "Short Break Mode (5m)";
-    let mut c3: i32 = 0;
-    if is_break { c3 = 1; }
-    let _ = window_add_menu_item(win, 8101, l1 as *u8, l1.length as i32, c1);
-    let _ = window_add_menu_item(win, 8102, l2 as *u8, l2.length as i32, 0);
-    let _ = window_add_menu_item(win, 8103, l3 as *u8, l3.length as i32, c3);
-}
-
-fn pack_clock_flags(use_24h: boolean, show_seconds: boolean) -> i32 {
-    let mut bits: i32 = 0;
-    if use_24h { bits = bits + 1; }
-    if show_seconds { bits = bits + 2; }
-    return bits;
-}
-
-fn launch_dock_item(zone_id: i32) {
-    if zone_id == 8201 {
-        let tgt: string = "explorer.exe";
-        let _ = sys_open_shell_utf8(tgt as *u8, tgt.length as i32);
-    } else if zone_id == 8202 {
-        let tgt: string = "notepad.exe";
-        let _ = sys_open_shell_utf8(tgt as *u8, tgt.length as i32);
-    } else if zone_id == 8203 {
-        let tgt: string = "calc.exe";
-        let _ = sys_open_shell_utf8(tgt as *u8, tgt.length as i32);
-    } else if zone_id == 8204 {
-        let tgt: string = "ms-settings:";
-        let _ = sys_open_shell_utf8(tgt as *u8, tgt.length as i32);
-    }
-}
-
-fn assert_ok(label: string, rc: i32, host: *u8) -> boolean ![io] {
-    if rc == 0 {
-        print.info("  [OK] " + label);
-        return true;
-    }
-    print.err("  [FAIL] " + label + " rc=" + int_to_string(rc as i64) + " err=" + get_last_error(host));
-    return false;
-}
-
-fn drain_logs(host: *u8) -> i32 ![io] {
-    let lvl_p: *u8 = alloc_bytes(4);
-    let len_p: *u8 = alloc_bytes(4);
-    let buf: *u8 = alloc_bytes(512);
-    let mut count: i32 = 0;
-    loop {
-        if host_pop_log_utf8(host, lvl_p as *i32, buf, 512, len_p as *i32) != 0 { break; }
-        print("  [native-log] " + buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_p)));
-        count = count + 1;
-    }
-    free_bytes(buf); free_bytes(len_p); free_bytes(lvl_p);
-    return count;
-}
+import {
+    HostSession,
+    RuntimeBuffers,
+    has_arg,
+    get_exe_dir,
+    host_session_start,
+    host_session_shutdown_ui,
+    host_session_destroy,
+    runtime_buffers_alloc,
+    runtime_buffers_free,
+    print_wait_stats
+} from "./host_lifecycle";
+import {
+    BuiltinWidgets,
+    builtin_widgets_create,
+    builtin_widgets_shutdown,
+    builtin_widgets_render_initial
+} from "./builtin_widgets";
+import {
+    SchedulerState,
+    scheduler_init,
+    scheduler_step_animation,
+    scheduler_step_tick,
+    scheduler_wait_for_work
+} from "./scheduler";
+import { event_routing_process_events } from "./event_routing";
+import { run_self_test } from "./self_test";
 
 fn main() -> i32 ![io] {
     let self_test: boolean = has_arg("--self-test");
@@ -255,588 +74,76 @@ fn main() -> i32 ![io] {
         return 1;
     }
 
-    let ptr_slot: *u8 = alloc_bytes(8);
-    if host_create(1, ptr_slot as **u8) != 0 {
-        print.err("host_create failed: " + get_last_error(0 as *u8));
-        free_bytes(ptr_slot);
-        return 2;
-    }
-    let host: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-    let adapter: string = get_adapter_name(host);
-    print("Adapter: " + adapter + " (dark_mode=" + int_to_string(sys_is_dark_mode() as i64) + ", caps=" + int_to_string(host_query_caps(host) as i64) + ")");
-
-    let _ = window_set_snap_enabled(host, 1);
-
-    let state_path: string = get_state_path();
-    let state_load_rc: i32 = state_load(host, state_path as *u8, state_path.length as i32);
-    let state_writable: boolean = state_load_rc == 0;
-    if !state_writable {
-        print.err("Warning: existing state file could not be read; preserving it and running with defaults");
+    let session: HostSession = host_session_start();
+    if session.failed_rc != 0 {
+        host_session_destroy(session);
+        return session.failed_rc;
     }
 
-    if !assert_ok("scene_create", scene_create(ptr_slot as **u8), host) { return 3; }
-    let scene: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-
-    // TRANSPARENT(1) | DESKTOP_ZORDER(2) | DRAGGABLE(16) = 19.
-    // Built-in widgets have fixed logical dimensions, so they are not RESIZABLE.
-    let win_flags: i32 = 19;
-    let t_clock: string = "Hiraeth Clock";
-    let t_sysmon: string = "Hiraeth Metrics";
-    let t_status: string = "Hiraeth Status";
-    let t_spark: string = "Hiraeth Telemetry";
-    let t_pomo: string = "Hiraeth Focus Timer";
-    let t_dock: string = "Hiraeth App Dock";
-
-    if !assert_ok("window_create(Clock)", window_create(host, 40, 40, 320, 148, win_flags, t_clock as *u8, t_clock.length as i32, ptr_slot as **u8), host) { return 4; }
-    let win_clock: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-    let id_clock_win: i64 = window_get_id(win_clock);
-    if !assert_ok("renderer_attach(Clock)", renderer_attach(host, win_clock, ptr_slot as **u8), host) { return 5; }
-    let ren_clock: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-
-    // Restore persisted Clock preferences (user_flags: bit 0 = 24h, bit 1 = show_seconds).
-    let id_c: string = "clock";
-    let mut clock_24h: boolean = true;
-    let mut clock_secs: boolean = true;
-    let uf_slot: *u8 = alloc_bytes(4);
-    if state_get_user_flags(host, id_c as *u8, id_c.length as i32, uf_slot as *i32) == 0 {
-        let saved_uf: i32 = sailfin_intrinsic_pointer_read_i32(uf_slot);
-        clock_24h = (saved_uf % 2) != 0;
-        clock_secs = ((saved_uf / 2) % 2) != 0;
+    let bufs: RuntimeBuffers = runtime_buffers_alloc();
+    let mut widgets: BuiltinWidgets = builtin_widgets_create(session, bufs);
+    if widgets.failed_rc != 0 {
+        builtin_widgets_shutdown(widgets);
+        host_session_destroy(session);
+        runtime_buffers_free(bufs);
+        return widgets.failed_rc;
     }
-    rebuild_clock_menu(win_clock, clock_24h, clock_secs);
-
-    if !assert_ok("window_create(SysMon)", window_create(host, 40, 280, 320, 132, win_flags, t_sysmon as *u8, t_sysmon.length as i32, ptr_slot as **u8), host) { return 6; }
-    let win_sysmon: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-    if !assert_ok("renderer_attach(SysMon)", renderer_attach(host, win_sysmon, ptr_slot as **u8), host) { return 7; }
-    let ren_sysmon: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-
-    if !assert_ok("window_create(Status)", window_create(host, 40, 496, 320, 110, win_flags, t_status as *u8, t_status.length as i32, ptr_slot as **u8), host) { return 8; }
-    let win_status: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-    if !assert_ok("renderer_attach(Status)", renderer_attach(host, win_status, ptr_slot as **u8), host) { return 9; }
-    let ren_status: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-
-    if !assert_ok("window_create(Sparkline)", window_create(host, 40, 680, 320, 146, win_flags, t_spark as *u8, t_spark.length as i32, ptr_slot as **u8), host) { return 10; }
-    let win_spark: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-    let _ = window_set_backdrop(win_spark, 1);  // Win11 Acrylic backdrop
-    if !assert_ok("renderer_attach(Sparkline)", renderer_attach(host, win_spark, ptr_slot as **u8), host) { return 11; }
-    let ren_spark: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-
-    if !assert_ok("window_create(Pomodoro)", window_create(host, 390, 40, 280, 136, win_flags, t_pomo as *u8, t_pomo.length as i32, ptr_slot as **u8), host) { return 12; }
-    let win_pomo: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-    let id_pomo_win: i64 = window_get_id(win_pomo);
-    configure_pomodoro_hit_zones(win_pomo);
-    let mut pomo_running: boolean = false;
-    let mut pomo_is_break: boolean = false;
-    let mut pomo_total_sec: i32 = 1500;
-    let mut pomo_remain_sec: i32 = 1500;
-    let mut pomo_end_ms: i64 = 0;
-    rebuild_pomodoro_menu(win_pomo, pomo_running, pomo_is_break);
-    if !assert_ok("renderer_attach(Pomodoro)", renderer_attach(host, win_pomo, ptr_slot as **u8), host) { return 13; }
-    let ren_pomo: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-
-    if !assert_ok("window_create(Dock)", window_create(host, 390, 200, 320, 72, win_flags, t_dock as *u8, t_dock.length as i32, ptr_slot as **u8), host) { return 14; }
-    let win_dock: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-    let id_dock_win: i64 = window_get_id(win_dock);
-    let _ = window_set_backdrop(win_dock, 1);  // Win11 Acrylic backdrop
-    configure_dock_hit_zones(win_dock);
-    if !assert_ok("renderer_attach(Dock)", renderer_attach(host, win_dock, ptr_slot as **u8), host) { return 15; }
-    let ren_dock: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
-
-    let nm_c: string = "System Clock";
-    let id_s: string = "sysmon";    let nm_s: string = "System Metrics";
-    let id_d: string = "status";    let nm_d: string = "Host Diagnostics";
-    let id_g: string = "sparkline"; let nm_g: string = "Live Telemetry";
-    let id_p: string = "pomodoro";  let nm_p: string = "Focus Timer";
-    let id_k: string = "dock";      let nm_k: string = "App Dock";
-    let _ = registry_register_builtin(host, id_c as *u8, id_c.length as i32, nm_c as *u8, nm_c.length as i32, win_clock, ren_clock, 40, 40);
-    let _ = registry_register_builtin(host, id_s as *u8, id_s.length as i32, nm_s as *u8, nm_s.length as i32, win_sysmon, ren_sysmon, 40, 280);
-    let _ = registry_register_builtin(host, id_d as *u8, id_d.length as i32, nm_d as *u8, nm_d.length as i32, win_status, ren_status, 40, 496);
-    let _ = registry_register_builtin(host, id_g as *u8, id_g.length as i32, nm_g as *u8, nm_g.length as i32, win_spark, ren_spark, 40, 680);
-    let _ = registry_register_builtin(host, id_p as *u8, id_p.length as i32, nm_p as *u8, nm_p.length as i32, win_pomo, ren_pomo, 390, 40);
-    let _ = registry_register_builtin(host, id_k as *u8, id_k.length as i32, nm_k as *u8, nm_k.length as i32, win_dock, ren_dock, 390, 200);
 
     let exe_dir: string = get_exe_dir();
     let mut plugins_dir: string = exe_dir + "\\..\\..\\plugins";
-    let mut plug_count: i32 = registry_sync_plugins(host, plugins_dir as *u8, plugins_dir.length as i32);
+    let mut plug_count: i32 = registry_sync_plugins(session.host, plugins_dir as *u8, plugins_dir.length as i32);
     if plug_count <= 0 {
         plugins_dir = exe_dir + "\\plugins";
-        plug_count = registry_sync_plugins(host, plugins_dir as *u8, plugins_dir.length as i32);
+        plug_count = registry_sync_plugins(session.host, plugins_dir as *u8, plugins_dir.length as i32);
     }
-    let reg_total: i32 = registry_count(host);
+    let reg_total: i32 = registry_count(session.host);
     print("Unified registry total: " + int_to_string(reg_total as i64) + " (" + int_to_string(plug_count as i64) + " plugin(s))");
 
     let tip: string = "Hiraeth Widget Engine";
-    let _ = tray_init(host, tip as *u8, tip.length as i32);
-    let _ = manager_create(host);
-    if open_mgr { let _ = manager_set_visible(host, 1); }
+    let _ = tray_init(session.host, tip as *u8, tip.length as i32);
+    let _ = manager_create(session.host);
+    if open_mgr { let _ = manager_set_visible(session.host, 1); }
 
-    // Scratch slots.
-    let yr_p: *u8 = alloc_bytes(4); let mo_p: *u8 = alloc_bytes(4); let dy_p: *u8 = alloc_bytes(4);
-    let hr_p: *u8 = alloc_bytes(4); let mn_p: *u8 = alloc_bytes(4); let sc_p: *u8 = alloc_bytes(4); let ms_p: *u8 = alloc_bytes(4);
-    let cpu_p: *u8 = alloc_bytes(4); let rmp_p: *u8 = alloc_bytes(4); let rmu_p: *u8 = alloc_bytes(4); let rmt_p: *u8 = alloc_bytes(4);
-    let bat_p: *u8 = alloc_bytes(4); let chg_p: *u8 = alloc_bytes(4); let hbt_p: *u8 = alloc_bytes(4);
-    let ndn_p: *u8 = alloc_bytes(4); let nup_p: *u8 = alloc_bytes(4);
-    let st_pres: *u8 = alloc_bytes(4); let st_draw: *u8 = alloc_bytes(4); let st_gly: *u8 = alloc_bytes(4); let st_upl: *u8 = alloc_bytes(4);
-    let ev_k: *u8 = alloc_bytes(4); let ev_w: *u8 = alloc_bytes(8);
-    let ev_a: *u8 = alloc_bytes(4); let ev_b: *u8 = alloc_bytes(4); let ev_c: *u8 = alloc_bytes(4); let ev_d: *u8 = alloc_bytes(4);
-    let hs_pres: *u8 = alloc_bytes(4); let hs_commits: *u8 = alloc_bytes(4); let hs_coal: *u8 = alloc_bytes(4);
-    let hs_targets: *u8 = alloc_bytes(4); let hs_upload: *u8 = alloc_bytes(4);
-    let ws_waits: *u8 = alloc_bytes(8); let ws_wakes: *u8 = alloc_bytes(8);
-    let ws_timeouts: *u8 = alloc_bytes(8); let ws_waited: *u8 = alloc_bytes(8);
+    let mut sched: SchedulerState = scheduler_init(bufs);
 
-    // 24-sample CPU history ring buffer (u8 bytes 0..100).
-    let sample_cap: i32 = 24;
-    let samples: *u8 = alloc_bytes(sample_cap as usize);
-    let mut si: i32 = 0;
-    loop {
-        if si >= sample_cap { break; }
-        write_u8(samples, si, 10);
-        si = si + 1;
-    }
-    let mut sample_head: i32 = 0;
-
-    let _ = sys_get_metrics(cpu_p as *i32, rmp_p as *i32, rmu_p as *i32, rmt_p as *i32);
-    let _ = sys_get_battery(bat_p as *i32, chg_p as *i32, hbt_p as *i32);
-    let _ = sys_get_network_kbps(ndn_p as *i32, nup_p as *i32);
-    let _ = sys_get_local_time(yr_p as *i32, mo_p as *i32, dy_p as *i32, hr_p as *i32, mn_p as *i32, sc_p as *i32, ms_p as *i32);
-    let dpi0: i32 = window_get_dpi_percent(win_clock);
-
-    // One-shot animation display state (snaps to exact target when settled).
-    let mut target_cpu: f64 = sailfin_intrinsic_pointer_read_i32(cpu_p) as f64;
-    let mut target_ram: f64 = sailfin_intrinsic_pointer_read_i32(rmp_p) as f64;
-    let mut target_bat: f64 = sailfin_intrinsic_pointer_read_i32(bat_p) as f64;
-    let mut disp_cpu: f64 = target_cpu;
-    let mut disp_ram: f64 = target_ram;
-    let mut disp_bat: f64 = target_bat;
-    let mut anim_active: boolean = false;
-    let mut last_anim_ms: i64 = 0;
-
-    let _ = host_begin_present_batch(host);
-    let _ = render_clock_widget(scene, ren_clock,
-        sailfin_intrinsic_pointer_read_i32(yr_p), sailfin_intrinsic_pointer_read_i32(mo_p), sailfin_intrinsic_pointer_read_i32(dy_p),
-        sailfin_intrinsic_pointer_read_i32(hr_p), sailfin_intrinsic_pointer_read_i32(mn_p), sailfin_intrinsic_pointer_read_i32(sc_p),
-        clock_24h, clock_secs);
-    let _ = renderer_present(ren_clock, 0);
-
-    let _ = render_sysmon_widget(scene, ren_sysmon,
-        sailfin_intrinsic_pointer_read_i32(cpu_p), sailfin_intrinsic_pointer_read_i32(rmp_p),
-        sailfin_intrinsic_pointer_read_i32(rmu_p), sailfin_intrinsic_pointer_read_i32(rmt_p),
-        disp_cpu, disp_ram);
-    let _ = renderer_present(ren_sysmon, 0);
-
-    let _ = render_sparkline_widget(scene, ren_spark, samples, sample_cap, sample_head,
-        sailfin_intrinsic_pointer_read_i32(cpu_p),
-        sailfin_intrinsic_pointer_read_i32(ndn_p), sailfin_intrinsic_pointer_read_i32(nup_p),
-        sailfin_intrinsic_pointer_read_i32(bat_p), disp_bat,
-        sailfin_intrinsic_pointer_read_i32(chg_p), sailfin_intrinsic_pointer_read_i32(hbt_p));
-    let _ = renderer_present(ren_spark, 0);
-
-    let _ = render_pomodoro_widget(scene, ren_pomo, pomo_remain_sec, pomo_total_sec, pomo_running, pomo_is_break);
-    let _ = renderer_present(ren_pomo, 0);
-
-    let _ = render_dock_widget(scene, ren_dock);
-    let _ = renderer_present(ren_dock, 0);
-
-    let _ = renderer_get_stats(ren_clock, st_pres as *i32, st_draw as *i32, st_gly as *i32, st_upl as *i32);
-    let _ = render_status_widget(scene, ren_status, adapter, dpi0,
-        sailfin_intrinsic_pointer_read_i32(st_pres), sailfin_intrinsic_pointer_read_i32(st_gly),
-        host_get_debug_error_count(host));
-    let _ = renderer_present(ren_status, 0);
-
-    let rendered_plugins: i32 = registry_tick_and_render(host);
-    let _ = host_end_present_batch(host);
+    let _ = host_begin_present_batch(session.host);
+    builtin_widgets_render_initial(session, widgets, bufs, sched.disp_cpu, sched.disp_ram, sched.disp_bat);
+    let rendered_plugins: i32 = registry_tick_and_render(session.host);
+    let _ = host_end_present_batch(session.host);
     print("Plugins rendered: " + int_to_string(rendered_plugins as i64));
 
     let mut exit_code: i32 = 0;
 
     if self_test {
-        let _ = host_pump_messages(host);
-
-        let stats_rc: i32 = host_get_render_stats(host, hs_pres as *i32, hs_commits as *i32, hs_coal as *i32, hs_targets as *i32, hs_upload as *i32);
-        let rstat_presents: i32 = sailfin_intrinsic_pointer_read_i32(hs_pres);
-        let rstat_commits: i32 = sailfin_intrinsic_pointer_read_i32(hs_commits);
-        let rstat_coalesced: i32 = sailfin_intrinsic_pointer_read_i32(hs_coal);
-        let rstat_targets: i32 = sailfin_intrinsic_pointer_read_i32(hs_targets);
-        let rstat_upload: i32 = sailfin_intrinsic_pointer_read_i32(hs_upload);
-        let rstat_old_upload: i32 = rstat_targets * 655872;
-        print("  Render stats: targets=" + int_to_string(rstat_targets as i64) + " presents=" + int_to_string(rstat_presents as i64) + " dcomp_commits=" + int_to_string(rstat_commits as i64) + " coalesced=" + int_to_string(rstat_coalesced as i64) + " upload_bytes=" + int_to_string(rstat_upload as i64) + " old_upload_bytes=" + int_to_string(rstat_old_upload as i64));
-        if stats_rc != 0 || rstat_targets < 10 || rstat_upload <= 0 || rstat_upload >= rstat_old_upload {
-            print.err("  [FAIL] Right-sized upload buffers not in expected initial bucket");
-            exit_code = 21;
-        } else if rstat_coalesced <= 0 {
-            print.err("  [FAIL] DComp present batching did not coalesce startup presents");
-            exit_code = 22;
-        } else {
-            print.info("  [OK] DComp commit coalescing + right-sized upload buffers verified");
-        }
-
-        if reg_total < 11 || rendered_plugins < 5 {
-            print.err("  [FAIL] Expected >=11 widgets (6 built-in + 5 plugins), got " + int_to_string(reg_total as i64));
-            exit_code = 11;
-        } else {
-            print.info("  [OK] All 6 built-ins (incl. Sparkline, Pomodoro, Dock) + 5 plugins active");
-        }
-
-        // Verify eased one-shot animation helper converges and settles strictly to target.
-        let mut av: f64 = 0.0;
-        let mut steps: i32 = 0;
-        loop {
-            if steps >= 100 { break; }
-            av = anim_lerp_step(av, 100.0, 0.28, 0.25);
-            steps = steps + 1;
-            if anim_is_settled(av, 100.0, 0.001) { break; }
-        }
-        if !anim_is_settled(av, 100.0, 0.001) || steps <= 0 || steps >= 100 {
-            print.err("  [FAIL] Eased animation did not settle cleanly (steps=" + int_to_string(steps as i64) + ")");
-            exit_code = 12;
-        } else {
-            print.info("  [OK] Eased animation converged & settled in " + int_to_string(steps as i64) + " step(s)");
-        }
-
-        // Verify persisted clock user_flags round-trip (restore original afterwards).
-        let orig_uf: i32 = pack_clock_flags(clock_24h, clock_secs);
-        let _ = state_set_user_flags(host, id_c as *u8, id_c.length as i32, 1);
-        let uf_chk: i32 = state_get_user_flags(host, id_c as *u8, id_c.length as i32, uf_slot as *i32);
-        if uf_chk != 0 || sailfin_intrinsic_pointer_read_i32(uf_slot) != 1 {
-            print.err("  [FAIL] user_flags persistence check failed");
-            exit_code = 13;
-        } else {
-            print.info("  [OK] Clock user_flags persistence verified");
-        }
-        let _ = state_set_user_flags(host, id_c as *u8, id_c.length as i32, orig_uf);
-
-        // Verify Manager Panel + Autostart/CapToggle UI.
-        let _ = manager_set_visible(host, 1);
-        if manager_render(host) != 0 {
-            print.err("  [FAIL] Manager Panel render failed");
-            exit_code = 14;
-        } else {
-            print.info("  [OK] Manager Panel rendered (10 widgets, live CAP/ALPHA/Autostart)");
-        }
-        let _ = manager_handle_zone_click(host, 100);
-
-        print("  Battery: " + int_to_string(sailfin_intrinsic_pointer_read_i32(bat_p) as i64) + "% (has=" + int_to_string(sailfin_intrinsic_pointer_read_i32(hbt_p) as i64) + ")");
-        print("  Net:     DN=" + int_to_string(sailfin_intrinsic_pointer_read_i32(ndn_p) as i64) + " KB/s UP=" + int_to_string(sailfin_intrinsic_pointer_read_i32(nup_p) as i64) + " KB/s");
-
-        // Verify capability enforcement across all 5 plugins.
-        let mut total_denied: i32 = 0;
-        let mut pi: i32 = 0;
-        let info_buf: *u8 = alloc_bytes(512);
-        let info_len: *u8 = alloc_bytes(4);
-        loop {
-            if pi >= plugins_count(host) { break; }
-            total_denied = total_denied + plugin_get_denied_count(host, pi);
-            let _ = plugin_get_info_utf8(host, pi, info_buf, 512, info_len as *i32);
-            print("  plugin[" + int_to_string(pi as i64) + "]: " + buf_to_string(info_buf, sailfin_intrinsic_pointer_read_i32(info_len)));
-            pi = pi + 1;
-        }
-        free_bytes(info_len); free_bytes(info_buf);
-        if total_denied < 1 {
-            print.err("  [FAIL] Expected runtime capability denial");
-            exit_code = 15;
-        } else {
-            print.info("  [OK] Capability enforcement verified (denied=" + int_to_string(total_denied as i64) + ")");
-        }
-
-        // Dirty-only present check.
-        let _ = renderer_present(ren_clock, 0);
-        let _ = renderer_get_stats(ren_clock, st_pres as *i32, st_draw as *i32, st_gly as *i32, st_upl as *i32);
-        let p0: i32 = sailfin_intrinsic_pointer_read_i32(st_pres);
-        let _ = renderer_present(ren_clock, 0);
-        let _ = renderer_get_stats(ren_clock, st_pres as *i32, st_draw as *i32, st_gly as *i32, st_upl as *i32);
-        if sailfin_intrinsic_pointer_read_i32(st_pres) != p0 {
-            print.err("  [FAIL] Idle present incremented");
-            exit_code = 16;
-        } else {
-            print.info("  [OK] Dirty-only presentation (0 idle GPU presents)");
-        }
-
-        // Simulated device-loss recovery across all 11 swap-chain targets.
-        let _ = renderer_simulate_device_loss(host);
-        let _ = render_clock_widget(scene, ren_clock, 2026, 12, 31, 1, 10, 0, false, true);
-        if renderer_present(ren_clock, 0) != -5 {
-            print.err("  [FAIL] Expected WDE_ERR_DEVICE_LOST");
-            exit_code = 17;
-        } else if !assert_ok("renderer_recover_device (11 targets)", renderer_recover_device(host), host) {
-            exit_code = 18;
-        } else {
-            let _ = registry_tick_and_render(host);
-        }
-
-        // Atomic state store save (skipped when an existing state file failed to load).
-        if state_writable {
-            if !assert_ok("atomic state_save", state_save(host, state_path as *u8, state_path.length as i32), host) {
-                exit_code = 19;
-            }
-        }
-
-        if host_get_debug_error_count(host) != 0 {
-            print.err("  [FAIL] D3D12 debug layer reported errors");
-            exit_code = 20;
-        } else {
-            print.info("  [OK] D3D12 debug layer errors = 0");
-        }
-
-        let log_n: i32 = drain_logs(host);
-        print.info("  [OK] LogRing drained (" + int_to_string(log_n as i64) + " entries)");
-        let _ = host_get_render_stats(host, hs_pres as *i32, hs_commits as *i32, hs_coal as *i32, hs_targets as *i32, hs_upload as *i32);
-        let final_p: i32 = sailfin_intrinsic_pointer_read_i32(hs_pres);
-        let final_c: i32 = sailfin_intrinsic_pointer_read_i32(hs_commits);
-        let final_k: i32 = sailfin_intrinsic_pointer_read_i32(hs_coal);
-        let final_t: i32 = sailfin_intrinsic_pointer_read_i32(hs_targets);
-        let final_u: i32 = sailfin_intrinsic_pointer_read_i32(hs_upload);
-        print("  Final render stats: targets=" + int_to_string(final_t as i64) + " presents=" + int_to_string(final_p as i64) + " dcomp_commits=" + int_to_string(final_c as i64) + " coalesced=" + int_to_string(final_k as i64) + " upload_bytes=" + int_to_string(final_u as i64));
-        if exit_code == 0 {
-            print("=== FULL SUITE SELF-TEST PASSED (ABI v8) ===");
-        }
+        exit_code = run_self_test(session, widgets, bufs, sched, reg_total, rendered_plugins);
     } else {
         print("Running 10 unified widgets + System Tray (drag/snap/resize, right-click menus, Ctrl+Alt+Shift+M = Manager)...");
-        let mut running: boolean = true;
-        let mut last_sec: i32 = -1;
-        let mut next_tick_ms: i64 = 0;
-
         loop {
-            if !running { break; }
-            let _ = host_pump_messages(host);
-            let _ = host_begin_present_batch(host);
+            if !sched.running { break; }
+            let _ = host_pump_messages(session.host);
+            let _ = host_begin_present_batch(session.host);
 
-            loop {
-                if host_poll_event(host, ev_k as *i32, ev_w as *i64, ev_a as *i32, ev_b as *i32, ev_c as *i32, ev_d as *i32) != 0 { break; }
-                let kind: i32 = sailfin_intrinsic_pointer_read_i32(ev_k);
-                let wid: i64 = sailfin_intrinsic_pointer_read_i64(ev_w);
-                let ea: i32 = sailfin_intrinsic_pointer_read_i32(ev_a);
-                let eb: i32 = sailfin_intrinsic_pointer_read_i32(ev_b);
-                let ec: i32 = sailfin_intrinsic_pointer_read_i32(ev_c);
-
-                if kind == 2 {
-                    running = false;
-                } else if kind == 10 {
-                    let _ = renderer_recover_device(host);
-                    last_sec = -1;
-                    next_tick_ms = 0;
-                } else if kind == 16 && wid == id_clock_win {
-                    if ea == 7001 { clock_24h = !clock_24h; }
-                    if ea == 7002 { clock_secs = !clock_secs; }
-                    rebuild_clock_menu(win_clock, clock_24h, clock_secs);
-                    let _ = state_set_user_flags(host, id_c as *u8, id_c.length as i32, pack_clock_flags(clock_24h, clock_secs));
-                    if state_writable {
-                        let _ = state_save(host, state_path as *u8, state_path.length as i32);
-                    }
-                    last_sec = -1;
-                    next_tick_ms = 0;
-                } else if (kind == 13 || kind == 16) && wid == id_pomo_win {
-                    let pomo_now_ms: i64 = sys_monotonic_ms();
-                    if ea == 8001 || ea == 8101 {
-                        if !pomo_running {
-                            pomo_running = true;
-                            pomo_end_ms = pomo_now_ms + ((pomo_remain_sec as i64) * 1000);
-                        } else {
-                            let mut rem_ms: i64 = pomo_end_ms - pomo_now_ms;
-                            if rem_ms < 0 { rem_ms = 0; }
-                            pomo_remain_sec = ((rem_ms + 999) / 1000) as i32;
-                            pomo_running = false;
-                            pomo_end_ms = 0;
-                        }
-                    } else if ea == 8002 || ea == 8102 {
-                        pomo_running = false;
-                        pomo_end_ms = 0;
-                        pomo_remain_sec = pomo_total_sec;
-                    } else if ea == 8003 || ea == 8103 {
-                        pomo_running = false;
-                        pomo_end_ms = 0;
-                        pomo_is_break = !pomo_is_break;
-                        if pomo_is_break { pomo_total_sec = 300; } else { pomo_total_sec = 1500; }
-                        pomo_remain_sec = pomo_total_sec;
-                    }
-                    rebuild_pomodoro_menu(win_pomo, pomo_running, pomo_is_break);
-                    let _ = render_pomodoro_widget(scene, ren_pomo, pomo_remain_sec, pomo_total_sec, pomo_running, pomo_is_break);
-                    let _ = renderer_present(ren_pomo, 0);
-                } else if kind == 13 && wid == id_dock_win {
-                    launch_dock_item(ea);
-                } else {
-                    let _ = registry_handle_window_event(host, kind, wid, ea, eb, ec);
-                    if kind == 3 || kind == 4 || kind == 11 {
-                        if wid == id_dock_win {
-                            let _ = render_dock_widget(scene, ren_dock);
-                            let _ = renderer_present(ren_dock, 0);
-                        } else if wid == id_pomo_win {
-                            let _ = render_pomodoro_widget(scene, ren_pomo, pomo_remain_sec, pomo_total_sec, pomo_running, pomo_is_break);
-                            let _ = renderer_present(ren_pomo, 0);
-                        }
-                        last_sec = -1;
-                        next_tick_ms = 0;
-                    }
-                }
-            }
+            event_routing_process_events(session, widgets, bufs, sched);
 
             let now_ms: i64 = sys_monotonic_ms();
+            scheduler_step_animation(session, widgets, bufs, sched, now_ms);
+            scheduler_step_tick(session, widgets, bufs, sched, now_ms);
 
-            // Smooth one-shot animation step (frame-rate gated at ~30 ms; stops once settled).
-            if anim_active && (now_ms - last_anim_ms) >= 30 {
-                last_anim_ms = now_ms;
-                disp_cpu = anim_lerp_step(disp_cpu, target_cpu, 0.28, 0.25);
-                disp_ram = anim_lerp_step(disp_ram, target_ram, 0.28, 0.25);
-                disp_bat = anim_lerp_step(disp_bat, target_bat, 0.28, 0.25);
-                let _ = render_sysmon_widget(scene, ren_sysmon,
-                    sailfin_intrinsic_pointer_read_i32(cpu_p), sailfin_intrinsic_pointer_read_i32(rmp_p),
-                    sailfin_intrinsic_pointer_read_i32(rmu_p), sailfin_intrinsic_pointer_read_i32(rmt_p),
-                    disp_cpu, disp_ram);
-                let _ = renderer_present(ren_sysmon, 0);
-                let _ = render_sparkline_widget(scene, ren_spark, samples, sample_cap, sample_head,
-                    sailfin_intrinsic_pointer_read_i32(cpu_p),
-                    sailfin_intrinsic_pointer_read_i32(ndn_p), sailfin_intrinsic_pointer_read_i32(nup_p),
-                    sailfin_intrinsic_pointer_read_i32(bat_p), disp_bat,
-                    sailfin_intrinsic_pointer_read_i32(chg_p), sailfin_intrinsic_pointer_read_i32(hbt_p));
-                let _ = renderer_present(ren_spark, 0);
-                if anim_is_settled(disp_cpu, target_cpu, 0.25) &&
-                   anim_is_settled(disp_ram, target_ram, 0.25) &&
-                   anim_is_settled(disp_bat, target_bat, 0.25) {
-                    disp_cpu = target_cpu;
-                    disp_ram = target_ram;
-                    disp_bat = target_bat;
-                    anim_active = false;
-                }
-            }
-
-            if now_ms >= next_tick_ms {
-                let _ = sys_get_local_time(yr_p as *i32, mo_p as *i32, dy_p as *i32, hr_p as *i32, mn_p as *i32, sc_p as *i32, ms_p as *i32);
-                let cur_sec: i32 = sailfin_intrinsic_pointer_read_i32(sc_p);
-                let cur_ms: i32 = sailfin_intrinsic_pointer_read_i32(ms_p);
-                let min_plug_ms: i32 = plugins_min_refresh_ms(host);
-                let mut next_wait: i64 = (1000 - (cur_ms as i64)) + 5;
-                if next_wait < 20 { next_wait = 20; }
-                if next_wait > (min_plug_ms as i64) { next_wait = min_plug_ms as i64; }
-                next_tick_ms = now_ms + next_wait;
-                if cur_sec != last_sec {
-                    last_sec = cur_sec;
-                    let _ = plugin_check_hot_reload(host);
-                    let _ = sys_get_metrics(cpu_p as *i32, rmp_p as *i32, rmu_p as *i32, rmt_p as *i32);
-                    let _ = sys_get_battery(bat_p as *i32, chg_p as *i32, hbt_p as *i32);
-                    let _ = sys_get_network_kbps(ndn_p as *i32, nup_p as *i32);
-
-                    let cur_cpu: i32 = sailfin_intrinsic_pointer_read_i32(cpu_p);
-                    target_cpu = cur_cpu as f64;
-                    target_ram = sailfin_intrinsic_pointer_read_i32(rmp_p) as f64;
-                    target_bat = sailfin_intrinsic_pointer_read_i32(bat_p) as f64;
-                    if !anim_is_settled(disp_cpu, target_cpu, 0.25) ||
-                       !anim_is_settled(disp_ram, target_ram, 0.25) ||
-                       !anim_is_settled(disp_bat, target_bat, 0.25) {
-                        if !anim_active {
-                            last_anim_ms = now_ms;
-                        }
-                        anim_active = true;
-                    }
-
-                    write_u8(samples, sample_head, cur_cpu as u8);
-                    sample_head = (sample_head + 1) % sample_cap;
-
-                    if pomo_running {
-                        // Monotonic deadline: if the host is suspended or stalled past pomo_end_ms,
-                        // expiration is detected on the next tick and transitions Focus <-> Break cleanly.
-                        let mut rem_ms: i64 = pomo_end_ms - now_ms;
-                        if rem_ms < 0 { rem_ms = 0; }
-                        pomo_remain_sec = ((rem_ms + 999) / 1000) as i32;
-                        if rem_ms <= 0 {
-                            // Auto-toggle Focus <-> Break when the monotonic deadline is reached.
-                            pomo_is_break = !pomo_is_break;
-                            if pomo_is_break { pomo_total_sec = 300; } else { pomo_total_sec = 1500; }
-                            pomo_remain_sec = pomo_total_sec;
-                            pomo_running = false;
-                            pomo_end_ms = 0;
-                            rebuild_pomodoro_menu(win_pomo, pomo_running, pomo_is_break);
-                        }
-                        let _ = render_pomodoro_widget(scene, ren_pomo, pomo_remain_sec, pomo_total_sec, pomo_running, pomo_is_break);
-                        let _ = renderer_present(ren_pomo, 0);
-                    }
-
-                    let _ = render_clock_widget(scene, ren_clock,
-                        sailfin_intrinsic_pointer_read_i32(yr_p), sailfin_intrinsic_pointer_read_i32(mo_p), sailfin_intrinsic_pointer_read_i32(dy_p),
-                        sailfin_intrinsic_pointer_read_i32(hr_p), sailfin_intrinsic_pointer_read_i32(mn_p), cur_sec,
-                        clock_24h, clock_secs);
-                    let _ = renderer_present(ren_clock, 0);
-
-                    let _ = render_sysmon_widget(scene, ren_sysmon,
-                        cur_cpu, sailfin_intrinsic_pointer_read_i32(rmp_p),
-                        sailfin_intrinsic_pointer_read_i32(rmu_p), sailfin_intrinsic_pointer_read_i32(rmt_p),
-                        disp_cpu, disp_ram);
-                    let _ = renderer_present(ren_sysmon, 0);
-
-                    let _ = render_sparkline_widget(scene, ren_spark, samples, sample_cap, sample_head,
-                        cur_cpu, sailfin_intrinsic_pointer_read_i32(ndn_p), sailfin_intrinsic_pointer_read_i32(nup_p),
-                        sailfin_intrinsic_pointer_read_i32(bat_p), disp_bat,
-                        sailfin_intrinsic_pointer_read_i32(chg_p), sailfin_intrinsic_pointer_read_i32(hbt_p));
-                    let _ = renderer_present(ren_spark, 0);
-
-                    let _ = renderer_get_stats(ren_clock, st_pres as *i32, st_draw as *i32, st_gly as *i32, st_upl as *i32);
-                    let _ = render_status_widget(scene, ren_status, adapter,
-                        window_get_dpi_percent(win_status),
-                        sailfin_intrinsic_pointer_read_i32(st_pres),
-                        sailfin_intrinsic_pointer_read_i32(st_gly),
-                        host_get_debug_error_count(host));
-                    let _ = renderer_present(ren_status, 0);
-
-                    if manager_is_visible(host) != 0 { let _ = manager_render(host); }
-                }
-                // Render plugins on the scheduler tick; per-plugin refresh_ms throttles actual presents.
-                let _ = registry_tick_and_render(host);
-            }
-
-            let _ = host_end_present_batch(host);
-            if !running { break; }
-            let wake_now_ms: i64 = sys_monotonic_ms();
-            let mut wake_delay: i64 = 0;
-            if next_tick_ms > wake_now_ms {
-                wake_delay = next_tick_ms - wake_now_ms;
-            }
-            if wake_delay > 1005 { wake_delay = 1005; }
-            if anim_active {
-                let mut anim_rem: i64 = 0;
-                if (last_anim_ms + 30) > wake_now_ms {
-                    anim_rem = (last_anim_ms + 30) - wake_now_ms;
-                }
-                if anim_rem < wake_delay { wake_delay = anim_rem; }
-            }
-            if wake_delay > 0 {
-                let _ = host_wait_for_work(host, wake_delay as i32);
-            }
+            let _ = host_end_present_batch(session.host);
+            if !sched.running { break; }
+            scheduler_wait_for_work(session, sched);
         }
 
-        if state_writable {
-            let _ = state_save(host, state_path as *u8, state_path.length as i32);
+        if session.state_writable {
+            let _ = state_save(session.host, session.state_path as *u8, session.state_path.length as i32);
         }
-        let _ = host_get_wait_stats(host, ws_waits as *i64, ws_wakes as *i64, ws_timeouts as *i64, ws_waited as *i64);
-        let fw_calls: i64 = sailfin_intrinsic_pointer_read_i64(ws_waits);
-        let fw_wakes: i64 = sailfin_intrinsic_pointer_read_i64(ws_wakes);
-        let fw_timeouts: i64 = sailfin_intrinsic_pointer_read_i64(ws_timeouts);
-        let fw_waited: i64 = sailfin_intrinsic_pointer_read_i64(ws_waited);
-        print("Final wait stats: waits=" + int_to_string(fw_calls) + " wakes=" + int_to_string(fw_wakes) + " timeouts=" + int_to_string(fw_timeouts) + " waited_ms=" + int_to_string(fw_waited));
+        print_wait_stats(session, bufs);
     }
 
-    tray_shutdown(host);
-    manager_destroy(host);
-    renderer_destroy(ren_dock);
-    renderer_destroy(ren_pomo);
-    renderer_destroy(ren_spark);
-    renderer_destroy(ren_status);
-    renderer_destroy(ren_sysmon);
-    renderer_destroy(ren_clock);
-    window_destroy(win_dock);
-    window_destroy(win_pomo);
-    window_destroy(win_spark);
-    window_destroy(win_status);
-    window_destroy(win_sysmon);
-    window_destroy(win_clock);
-    scene_destroy(scene);
-    host_destroy(host);
-
-    free_bytes(samples);
-    free_bytes(uf_slot);
-    free_bytes(ev_d); free_bytes(ev_c); free_bytes(ev_b); free_bytes(ev_a); free_bytes(ev_w); free_bytes(ev_k);
-    free_bytes(st_upl); free_bytes(st_gly); free_bytes(st_draw); free_bytes(st_pres);
-    free_bytes(nup_p); free_bytes(ndn_p); free_bytes(hbt_p); free_bytes(chg_p); free_bytes(bat_p);
-    free_bytes(rmt_p); free_bytes(rmu_p); free_bytes(rmp_p); free_bytes(cpu_p);
-    free_bytes(ms_p); free_bytes(sc_p); free_bytes(mn_p); free_bytes(hr_p); free_bytes(dy_p); free_bytes(mo_p); free_bytes(yr_p);
-    free_bytes(ptr_slot);
+    host_session_shutdown_ui(session);
+    builtin_widgets_shutdown(widgets);
+    host_session_destroy(session);
+    runtime_buffers_free(bufs);
 
     return exit_code;
 }

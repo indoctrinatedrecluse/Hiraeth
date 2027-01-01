@@ -1,0 +1,193 @@
+// sailfin/app/src/self_test.sfn
+// Automated M1-M8 self-test orchestration.
+
+import { int_to_string } from "sfn/strings";
+import {
+    alloc_bytes,
+    free_bytes,
+    host_pump_messages,
+    host_get_render_stats,
+    host_get_debug_error_count,
+    renderer_present,
+    renderer_get_stats,
+    state_save,
+    state_get_user_flags,
+    state_set_user_flags,
+    manager_set_visible,
+    manager_render,
+    manager_handle_zone_click,
+    plugins_count,
+    plugin_get_denied_count,
+    plugin_get_info_utf8,
+    registry_tick_and_render
+} from "./native_abi";
+import { anim_lerp_step, anim_is_settled } from "./anim";
+import {
+    HostSession,
+    RuntimeBuffers,
+    buf_to_string,
+    assert_ok,
+    drain_logs
+} from "./host_lifecycle";
+import {
+    BuiltinWidgets,
+    pack_clock_flags
+} from "./builtin_widgets";
+import { SchedulerState } from "./scheduler";
+import {
+    device_recovery_recover,
+    device_recovery_simulate_loss
+} from "./device_recovery";
+import { render_clock_widget } from "./widgets/clock";
+
+fn run_self_test(
+    session: HostSession,
+    w: BuiltinWidgets,
+    bufs: RuntimeBuffers,
+    sched: SchedulerState,
+    reg_total: i32,
+    rendered_plugins: i32
+) -> i32 ![io] {
+    let mut exit_code: i32 = 0;
+    let _ = host_pump_messages(session.host);
+
+    let stats_rc: i32 = host_get_render_stats(session.host, bufs.hs_pres as *i32, bufs.hs_commits as *i32, bufs.hs_coal as *i32, bufs.hs_targets as *i32, bufs.hs_upload as *i32);
+    let rstat_presents: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_pres);
+    let rstat_commits: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_commits);
+    let rstat_coalesced: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_coal);
+    let rstat_targets: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_targets);
+    let rstat_upload: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_upload);
+    let rstat_old_upload: i32 = rstat_targets * 655872;
+    print("  Render stats: targets=" + int_to_string(rstat_targets as i64) + " presents=" + int_to_string(rstat_presents as i64) + " dcomp_commits=" + int_to_string(rstat_commits as i64) + " coalesced=" + int_to_string(rstat_coalesced as i64) + " upload_bytes=" + int_to_string(rstat_upload as i64) + " old_upload_bytes=" + int_to_string(rstat_old_upload as i64));
+    if stats_rc != 0 || rstat_targets < 10 || rstat_upload <= 0 || rstat_upload >= rstat_old_upload {
+        print.err("  [FAIL] Right-sized upload buffers not in expected initial bucket");
+        exit_code = 21;
+    } else if rstat_coalesced <= 0 {
+        print.err("  [FAIL] DComp present batching did not coalesce startup presents");
+        exit_code = 22;
+    } else {
+        print.info("  [OK] DComp commit coalescing + right-sized upload buffers verified");
+    }
+
+    if reg_total < 11 || rendered_plugins < 5 {
+        print.err("  [FAIL] Expected >=11 widgets (6 built-in + 5 plugins), got " + int_to_string(reg_total as i64));
+        exit_code = 11;
+    } else {
+        print.info("  [OK] All 6 built-ins (incl. Sparkline, Pomodoro, Dock) + 5 plugins active");
+    }
+
+    // Verify eased one-shot animation helper converges and settles strictly to target.
+    let mut av: f64 = 0.0;
+    let mut steps: i32 = 0;
+    loop {
+        if steps >= 100 { break; }
+        av = anim_lerp_step(av, 100.0, 0.28, 0.25);
+        steps = steps + 1;
+        if anim_is_settled(av, 100.0, 0.001) { break; }
+    }
+    if !anim_is_settled(av, 100.0, 0.001) || steps <= 0 || steps >= 100 {
+        print.err("  [FAIL] Eased animation did not settle cleanly (steps=" + int_to_string(steps as i64) + ")");
+        exit_code = 12;
+    } else {
+        print.info("  [OK] Eased animation converged & settled in " + int_to_string(steps as i64) + " step(s)");
+    }
+
+    // Verify persisted clock user_flags round-trip (restore original afterwards).
+    let id_c: string = "clock";
+    let orig_uf: i32 = pack_clock_flags(w.clock_24h, w.clock_secs);
+    let _ = state_set_user_flags(session.host, id_c as *u8, id_c.length as i32, 1);
+    let uf_chk: i32 = state_get_user_flags(session.host, id_c as *u8, id_c.length as i32, bufs.uf_slot as *i32);
+    if uf_chk != 0 || sailfin_intrinsic_pointer_read_i32(bufs.uf_slot) != 1 {
+        print.err("  [FAIL] user_flags persistence check failed");
+        exit_code = 13;
+    } else {
+        print.info("  [OK] Clock user_flags persistence verified");
+    }
+    let _ = state_set_user_flags(session.host, id_c as *u8, id_c.length as i32, orig_uf);
+
+    // Verify Manager Panel + Autostart/CapToggle UI.
+    let _ = manager_set_visible(session.host, 1);
+    if manager_render(session.host) != 0 {
+        print.err("  [FAIL] Manager Panel render failed");
+        exit_code = 14;
+    } else {
+        print.info("  [OK] Manager Panel rendered (10 widgets, live CAP/ALPHA/Autostart)");
+    }
+    let _ = manager_handle_zone_click(session.host, 100);
+
+    print("  Battery: " + int_to_string(sailfin_intrinsic_pointer_read_i32(bufs.bat_p) as i64) + "% (has=" + int_to_string(sailfin_intrinsic_pointer_read_i32(bufs.hbt_p) as i64) + ")");
+    print("  Net:     DN=" + int_to_string(sailfin_intrinsic_pointer_read_i32(bufs.ndn_p) as i64) + " KB/s UP=" + int_to_string(sailfin_intrinsic_pointer_read_i32(bufs.nup_p) as i64) + " KB/s");
+
+    // Verify capability enforcement across all 5 plugins.
+    let mut total_denied: i32 = 0;
+    let mut pi: i32 = 0;
+    let info_buf: *u8 = alloc_bytes(512);
+    let info_len: *u8 = alloc_bytes(4);
+    loop {
+        if pi >= plugins_count(session.host) { break; }
+        total_denied = total_denied + plugin_get_denied_count(session.host, pi);
+        let _ = plugin_get_info_utf8(session.host, pi, info_buf, 512, info_len as *i32);
+        print("  plugin[" + int_to_string(pi as i64) + "]: " + buf_to_string(info_buf, sailfin_intrinsic_pointer_read_i32(info_len)));
+        pi = pi + 1;
+    }
+    free_bytes(info_len); free_bytes(info_buf);
+    if total_denied < 1 {
+        print.err("  [FAIL] Expected runtime capability denial");
+        exit_code = 15;
+    } else {
+        print.info("  [OK] Capability enforcement verified (denied=" + int_to_string(total_denied as i64) + ")");
+    }
+
+    // Dirty-only present check.
+    let _ = renderer_present(w.ren_clock, 0);
+    let _ = renderer_get_stats(w.ren_clock, bufs.st_pres as *i32, bufs.st_draw as *i32, bufs.st_gly as *i32, bufs.st_upl as *i32);
+    let p0: i32 = sailfin_intrinsic_pointer_read_i32(bufs.st_pres);
+    let _ = renderer_present(w.ren_clock, 0);
+    let _ = renderer_get_stats(w.ren_clock, bufs.st_pres as *i32, bufs.st_draw as *i32, bufs.st_gly as *i32, bufs.st_upl as *i32);
+    if sailfin_intrinsic_pointer_read_i32(bufs.st_pres) != p0 {
+        print.err("  [FAIL] Idle present incremented");
+        exit_code = 16;
+    } else {
+        print.info("  [OK] Dirty-only presentation (0 idle GPU presents)");
+    }
+
+    // Simulated device-loss recovery across all 11 swap-chain targets.
+    let _ = device_recovery_simulate_loss(session.host);
+    let _ = render_clock_widget(session.scene, w.ren_clock, 2026, 12, 31, 1, 10, 0, false, true);
+    if renderer_present(w.ren_clock, 0) != -5 {
+        print.err("  [FAIL] Expected WDE_ERR_DEVICE_LOST");
+        exit_code = 17;
+    } else if !assert_ok("renderer_recover_device (11 targets)", device_recovery_recover(session, sched), session.host) {
+        exit_code = 18;
+    } else {
+        let _ = registry_tick_and_render(session.host);
+    }
+
+    // Atomic state store save (skipped when an existing state file failed to load).
+    if session.state_writable {
+        if !assert_ok("atomic state_save", state_save(session.host, session.state_path as *u8, session.state_path.length as i32), session.host) {
+            exit_code = 19;
+        }
+    }
+
+    if host_get_debug_error_count(session.host) != 0 {
+        print.err("  [FAIL] D3D12 debug layer reported errors");
+        exit_code = 20;
+    } else {
+        print.info("  [OK] D3D12 debug layer errors = 0");
+    }
+
+    let log_n: i32 = drain_logs(session.host);
+    print.info("  [OK] LogRing drained (" + int_to_string(log_n as i64) + " entries)");
+    let _ = host_get_render_stats(session.host, bufs.hs_pres as *i32, bufs.hs_commits as *i32, bufs.hs_coal as *i32, bufs.hs_targets as *i32, bufs.hs_upload as *i32);
+    let final_p: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_pres);
+    let final_c: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_commits);
+    let final_k: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_coal);
+    let final_t: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_targets);
+    let final_u: i32 = sailfin_intrinsic_pointer_read_i32(bufs.hs_upload);
+    print("  Final render stats: targets=" + int_to_string(final_t as i64) + " presents=" + int_to_string(final_p as i64) + " dcomp_commits=" + int_to_string(final_c as i64) + " coalesced=" + int_to_string(final_k as i64) + " upload_bytes=" + int_to_string(final_u as i64));
+    if exit_code == 0 {
+        print("=== FULL SUITE SELF-TEST PASSED (ABI v8) ===");
+    }
+    return exit_code;
+}

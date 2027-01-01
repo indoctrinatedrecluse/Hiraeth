@@ -1,0 +1,71 @@
+// sailfin/app/src/event_routing.sfn
+// Host event queue polling and routing to widgets, recovery, and registry.
+
+import {
+    host_poll_event,
+    registry_handle_window_event
+} from "./native_abi";
+import { HostSession, RuntimeBuffers } from "./host_lifecycle";
+import {
+    BuiltinWidgets,
+    builtin_widgets_handle_clock_menu,
+    builtin_widgets_handle_pomodoro_action,
+    builtin_widgets_render_pomodoro,
+    builtin_widgets_refresh_dock,
+    launch_dock_item
+} from "./builtin_widgets";
+import { SchedulerState } from "./scheduler";
+import { device_recovery_handle_lost } from "./device_recovery";
+
+fn route_window_event(
+    kind: i32,
+    wid: i64,
+    ea: i32,
+    eb: i32,
+    ec: i32,
+    session: HostSession,
+    w: BuiltinWidgets,
+    s: SchedulerState
+) {
+    if kind == 2 {
+        s.running = false;
+    } else if kind == 10 {
+        device_recovery_handle_lost(session, s);
+    } else if kind == 16 && wid == w.id_clock_win {
+        builtin_widgets_handle_clock_menu(session, w, ea);
+        s.last_sec = -1;
+        s.next_tick_ms = 0;
+    } else if (kind == 13 || kind == 16) && wid == w.id_pomo_win {
+        builtin_widgets_handle_pomodoro_action(session, w, ea);
+    } else if kind == 13 && wid == w.id_dock_win {
+        launch_dock_item(ea);
+    } else {
+        let _ = registry_handle_window_event(session.host, kind, wid, ea, eb, ec);
+        if kind == 3 || kind == 4 || kind == 11 {
+            if wid == w.id_dock_win {
+                builtin_widgets_refresh_dock(session, w);
+            } else if wid == w.id_pomo_win {
+                builtin_widgets_render_pomodoro(session, w);
+            }
+            s.last_sec = -1;
+            s.next_tick_ms = 0;
+        }
+    }
+}
+
+fn event_routing_process_events(
+    session: HostSession,
+    w: BuiltinWidgets,
+    bufs: RuntimeBuffers,
+    s: SchedulerState
+) {
+    loop {
+        if host_poll_event(session.host, bufs.ev_k as *i32, bufs.ev_w as *i64, bufs.ev_a as *i32, bufs.ev_b as *i32, bufs.ev_c as *i32, bufs.ev_d as *i32) != 0 { break; }
+        let kind: i32 = sailfin_intrinsic_pointer_read_i32(bufs.ev_k);
+        let wid: i64 = sailfin_intrinsic_pointer_read_i64(bufs.ev_w);
+        let ea: i32 = sailfin_intrinsic_pointer_read_i32(bufs.ev_a);
+        let eb: i32 = sailfin_intrinsic_pointer_read_i32(bufs.ev_b);
+        let ec: i32 = sailfin_intrinsic_pointer_read_i32(bufs.ev_c);
+        route_window_event(kind, wid, ea, eb, ec, session, w, s);
+    }
+}

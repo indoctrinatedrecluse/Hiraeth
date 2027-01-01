@@ -176,7 +176,7 @@ const std::vector<DocSection>& widget_docs_sections() {
         },
         {
             "script", "Behavior Scripting",
-            "Event handlers, syntax, persistent state, and sandbox limits for .hscript files.",
+            "Event handlers, syntax, persistent state, and in-process capability-restricted runtime limits for .hscript files.",
             {
                 P("Attach a sibling script with [script] file = \"behavior.hscript\". Scripts are compiled when the plugin is scanned or reloaded, and rejected with a line-numbered error if syntax or the file itself is invalid."),
                 B("on_load(): runs once after scan/reload, before the first tick."),
@@ -196,7 +196,7 @@ const std::vector<DocSection>& widget_docs_sections() {
                 C("    active = !active"),
                 C("  }"),
                 C("}"),
-                P("Sandbox limits: script source <= 64 KiB; 16384 tokens; 4096 AST nodes; nesting <= 64; call depth <= 32; 16 arguments/parameters; 128 variables; 32-character identifiers; 1024-byte string literals; 20000 evaluation steps per event. Infinite loops stop with a runtime error instead of hanging the host. Errors set last_error and never crash the host."),
+                P("In-process capability-restricted scripting runtime limits: script source <= 64 KiB; 16384 tokens; 4096 AST nodes; nesting <= 64; call depth <= 32; 16 arguments/parameters; 128 variables; 32-character identifiers; 1024-byte string literals; 20000 evaluation steps per event. Infinite loops stop with a runtime error instead of hanging the host. Errors set last_error and never crash the host. This is an embedded interpreter inside the host process, not an OS-enforced isolation boundary; plugin authors must not mistake interpreter restrictions for process isolation."),
                 P("There are no filesystem, network, process, or native-call APIs. Only capability-gated get() reads and element setters are available. A valid reload resets variables and overrides and runs on_load() again."),
             }
         },
@@ -235,14 +235,14 @@ const std::vector<DocSection>& widget_docs_sections() {
         },
         {
             "package", "Packaging & Safety",
-            "Distributing .hwidget bundles and the sandbox/forward-compatibility guarantees.",
+            "Distributing .hwidget bundles and the capability-restricted/forward-compatibility guarantees.",
             {
                 P("Distribute widgets as .hwidget archives produced by tools/package_plugin.ps1 and installed by tools/install_plugin.ps1. Both scripts call the shared validator and refuse manifests with errors."),
                 B("Archive root must contain widget.toml plus any referenced .hscript file (packaging includes all files in the plugin folder)."),
                 B("Package filename is <id>-<version>.hwidget using the same id as [widget].id; a .sha256 sidecar is mandatory for installation."),
                 B("Installation verifies the hash, extracts to a temporary .staging folder, validates it, then replaces plugins/<id>/."),
                 B("Uninstall: tools/install_plugin.ps1 -PackagePath <id> -Uninstall."),
-                P("Safety model: no native code execution; scripts are interpreted in a bounded sandbox with capability-gated data; manifests and scripts have strict size and filename limits; duplicate ids and identity changes are protected on reload."),
+                P("Safety model: no native code execution; scripts run in the in-process capability-restricted scripting runtime with capability checks, execution budgets, recursion limits, resource limits, and constrained host APIs (not OS-enforced process isolation); manifests and scripts have strict size and filename limits; duplicate ids and identity changes are protected on reload."),
                 P("Freedom model: strict rules protect discovery, identity, state keys, files, and capability policy. Visual design and behavior remain free through arbitrary element composition, forward-compatible unknown keys/types (warn and degrade), event-driven element overrides, zones, and hot reload."),
                 C("package_plugin.ps1 -PluginDir .\\plugins\\my-widget"),
                 C("install_plugin.ps1 -PackagePath .\\build\\packages\\my-widget-0.1.0.hwidget"),

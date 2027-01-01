@@ -1,10 +1,10 @@
 # Hiraeth Widget Format Contract (`widget.toml` v1)
 
-Every declarative Hiraeth widget lives in its own directory under `plugins/<id>/widget.toml` and runs inside the native **in-process capability-restricted runtime** — no arbitrary native code is executed. (Note: this is an embedded interpreter with a restricted language and host API, not OS process isolation.) This document is the contract enforced by the shared validator at [native/plugins/manifest_contract.h](native/plugins/manifest_contract.h) / [manifest_contract.cpp](native/plugins/manifest_contract.cpp), which is used by the runtime, the standalone validator CLI, packaging/install scripts, and tests.
+Every declarative Hiraeth widget lives in its own directory under `plugins/<id>/widget.toml` and runs inside the native **in-process capability-restricted scripting runtime** — no arbitrary native code is executed. Its protections are capability checks, execution budgets, recursion limits, resource limits, and constrained host APIs. This is an embedded interpreter with a restricted language and host API, **not an OS-enforced isolation boundary**; plugin authors must not mistake interpreter restrictions for process isolation. This document is the contract enforced by the shared validator at [native/plugins/manifest_contract.h](native/plugins/manifest_contract.h) / [manifest_contract.cpp](native/plugins/manifest_contract.cpp), which is used by the runtime, the standalone validator CLI, packaging/install scripts, and tests.
 
 **Fixed file conventions (v1):** the manifest filename must be exactly `widget.toml` inside each `plugins/<id>/` directory, optional behavior scripts use the `.hscript` extension, and distributed bundles use the `.hwidget` extension. The loader only discovers `widget.toml`; directory-mode validator scans and the installer require that exact filename. Other manifest filenames or archive extensions are not part of v1. A `.hscript` file is referenced from `[script]` and must be a plain basename stored next to `widget.toml` (no subdirectories or path traversal).
 
-Loading and safety rules remain strict while visual composition and event-driven behavior stay open for extension: widgets compose arbitrary visuals from the element list and may attach an optional sandboxed `.hscript` that updates element properties in response to ticks and user clicks.
+Loading and safety rules remain strict while visual composition and event-driven behavior stay open for extension: widgets compose arbitrary visuals from the element list and may attach an optional `.hscript` that runs in the in-process capability-restricted scripting runtime and updates element properties in response to ticks and user clicks.
 
 ## Minimal Example
 
@@ -194,7 +194,7 @@ Additional validation of `text` templates:
 
 ## Behavior Scripting (`.hscript`)
 
-A widget can attach a small sandboxed script for event-driven behavior comparable to a Rainmeter skin script, without executing native code or exposing the operating system. The script is declarative-adjacent: it cannot draw directly, but it can override properties of elements declared in `widget.toml` and read capability-gated host data.
+A widget can attach a small `.hscript` for event-driven behavior comparable to a Rainmeter skin script, executed by the in-process capability-restricted scripting runtime without executing native code or exposing the operating system. The script is declarative-adjacent: it cannot draw directly, but it can override properties of elements declared in `widget.toml` and read capability-gated host data.
 
 ```toml
 [widget]
@@ -309,7 +309,9 @@ Setters target elements by their manifest `id`. Unknown ids are ignored safely a
 
 Other builtins: `now()`, `min(a, ...)`, `max(a, ...)`, `clamp(x, lo, hi)`, `abs(x)`, `floor(x)`, `round(x)`, `ceil(x)`, `sqrt(x)`, `sin(x)`, `cos(x)`, `pow(a, b)`, `lerp(a, b, t)`, `str(v)`, `num(v)`, `len(s)`. There are no filesystem, network, process, or native-call builtins.
 
-### Sandbox, Limits & Lifecycle
+### In-Process Capability-Restricted Scripting Runtime, Limits & Lifecycle
+
+This runtime is an embedded interpreter inside the host process, **not an OS-enforced isolation boundary**. Its protections are capability checks, execution budgets, recursion limits, resource limits, and constrained host APIs; plugin authors must not mistake these interpreter restrictions for process isolation.
 
 - Script source is capped at **64 KiB**; compilation is bounded by 16384 tokens, 4096 AST nodes, 64 nesting depth, 32 call depth, 16 parameters/arguments, 128 variables, 32-character identifiers/property names, and 1024-byte string literals.
 - Execution is step-budgeted (`20000` evaluation steps per event) so infinite loops terminate with a runtime error instead of hanging the host. Runtime errors set the behavior context's `last_error` and do not crash the host; the last successful overrides remain active.
@@ -384,7 +386,7 @@ The v1 contract deliberately separates **loading/safety rules** from **visual co
 
 - **Strict loading contract (errors reject the manifest):** fixed `widget.toml` location and `plugins/<id>/` identity, valid unique `[widget].id`, `schema_version = 1`, valid version, quoted-string/number syntax, required `[[element]].type`, element/zone quotas, unique valid element/zone ids, manifest-size limit, script filename/existence/size/syntax validation, capability enforcement, and duplicate-id / identity-change protection. These keep discovery, state keys, capability policy, and hot reload deterministic.
 - **Free UI implementation (warnings degrade gracefully):** widgets compose their own visuals freely from `round_rect`, `grad_rect`, `line`, `bar`, `ring`, and `text`, any coordinates, colors, radii, opacity, clipping, and frame/backdrop choices. The runtime does not enforce a specific layout or template. Unknown keys, unknown capability/metric names, unknown frame/backdrop styles, and unknown element types never reject a valid widget; they produce diagnostics and safe fallbacks/omissions so older runtimes can still load newer designs and newer runtimes can accept older manifests.
-- **Free behavior scripting (in-process capability-restricted):** an optional `.hscript` drives event handlers (`on_load`, `on_tick`, `on_click`) that override element properties while the runtime enforces capability-gated data access, bounded execution, and strict script file rules. Scripts cannot access files, network, processes, or native code, and unknown override properties are ignored instead of failing. Note that this is an embedded interpreter rather than OS process isolation.
+- **Free behavior scripting (in-process capability-restricted):** an optional `.hscript` drives event handlers (`on_load`, `on_tick`, `on_click`) that override element properties while the in-process capability-restricted scripting runtime enforces capability checks, execution budgets, recursion limits, resource limits, constrained host APIs, and strict script file rules. Scripts cannot access files, network, processes, or native code, and unknown override properties are ignored instead of failing. This is an embedded interpreter rather than an OS-enforced isolation boundary; plugin authors must not mistake interpreter restrictions for process isolation.
 - **Dynamic behavior:** `frame` geometry tracks live resized dimensions, `refresh_ms` throttles plugin presentation without blocking the host tick, hot reload updates visuals atomically while guarding identity, capability-gated templates re-evaluate live data on each render, and scripted element overrides, zones, and clicks update on each tick and interaction.
 
 ## Versioning & Compatibility

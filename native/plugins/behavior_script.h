@@ -67,7 +67,7 @@ struct BehaviorContext {
     uint32_t* denied_attempts = nullptr;
 };
 
-// Compiles a sandboxed .hscript source document. On failure error_out contains
+// Compiles an in-process capability-restricted .hscript source document. On failure error_out contains
 // a human-readable message with a line number.
 bool compile_behavior_script(const std::string& source, BehaviorProgram& out_program, std::string& error_out);
 

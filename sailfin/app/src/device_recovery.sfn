@@ -1,0 +1,24 @@
+// sailfin/app/src/device_recovery.sfn
+// Device-loss recovery orchestration shared by runtime events and self-test.
+
+import {
+    renderer_recover_device,
+    renderer_simulate_device_loss
+} from "./native_abi";
+import { HostSession } from "./host_lifecycle";
+import { SchedulerState } from "./scheduler";
+
+fn device_recovery_recover(session: HostSession, sched: SchedulerState) -> i32 {
+    let rc: i32 = renderer_recover_device(session.host);
+    sched.last_sec = -1;
+    sched.next_tick_ms = 0;
+    return rc;
+}
+
+fn device_recovery_handle_lost(session: HostSession, sched: SchedulerState) {
+    let _ = device_recovery_recover(session, sched);
+}
+
+fn device_recovery_simulate_loss(host: *u8) -> i32 {
+    return renderer_simulate_device_loss(host);
+}

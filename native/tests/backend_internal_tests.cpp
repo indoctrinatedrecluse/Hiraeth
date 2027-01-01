@@ -1,3 +1,10 @@
+// Windows integration tests for the internal D3D12 backend.
+// Requirements: an interactive Windows desktop session with D3D12, DirectComposition,
+// and the WARP software adapter available. The tests create hidden Win32 windows and
+// perform real D3D12/DirectComposition initialization using WDE_ADAPTER_FORCE_WARP.
+// Failures before the first [PASS] lines usually indicate missing/unavailable graphics
+// or desktop-composition support in the test environment, not a product bug.
+
 #include "abi/renderer_api.h"
 #include "d3d12/d3d12_backend.h"
 
@@ -393,12 +400,117 @@ int main() {
                   "present succeeds after buffer 0 size-change recovery");
         }
     }
-    check(ctx.drain_gpu(), "GPU drains before test target teardown");
+    check(ctx.drain_gpu() == wde::GpuSyncResult::kComplete, "GPU drains before test target teardown");
     ctx.destroy_target_resources(&target);
     mock.Reset();
     real_swap_chain.Reset();
 
-    // Recovery drain handling: explicit warnings for uninitialized vs lost devices.
+    // Synchronization failures on a healthy device must not be reported as device loss.
+    {
+        const wde::D3D12DeviceContext::TestSyncFault faults[] = {
+            wde::D3D12DeviceContext::TestSyncFault::kSignal,
+            wde::D3D12DeviceContext::TestSyncFault::kSetEventOnCompletion,
+            wde::D3D12DeviceContext::TestSyncFault::kWait,
+        };
+        const char* labels[] = {
+            "queue Signal failure",
+            "SetEventOnCompletion failure",
+            "WaitForSingleObject failure",
+        };
+        for (size_t i = 0; i < 3; ++i) {
+            log.clear();
+            ctx.set_test_sync_fault(faults[i]);
+            const wde::GpuSyncResult drained = ctx.drain_gpu();
+            const std::string label = labels[i];
+            check(drained == wde::GpuSyncResult::kSyncFailed,
+                  ("drain reports synchronization failure for " + label).c_str());
+            check(!ctx.is_device_lost(),
+                  ("healthy device remains non-lost after " + label).c_str());
+            check(log_contains(log, wde::kLogError, "device not confirmed lost"),
+                  ("drain logs unresolved sync explicitly for " + label).c_str());
+            ctx.set_test_sync_fault(wde::D3D12DeviceContext::TestSyncFault::kNone);
+            check(ctx.drain_gpu() == wde::GpuSyncResult::kComplete,
+                  ("drain recovers after transient " + label).c_str());
+        }
+    }
+
+    // Multi-target recovery: sync failure aborts without teardown; partial rebuild
+    // failure rolls back and a second recovery attempt succeeds.
+    HWND hwnd2 = create_test_window();
+    check(hwnd2 != nullptr, "second hidden test window created");
+    {
+        wde::SwapChainTarget t1;
+        wde::SwapChainTarget t2;
+        const bool t1_ok = create_test_target(ctx, hwnd, t1);
+        bool t2_ok = false;
+        if (hwnd2 != nullptr) {
+            t2_ok = create_test_target(ctx, hwnd2, t2);
+        }
+
+        // Recovery drain failure without confirmed device loss must not destroy targets.
+        if (t1_ok) {
+            Microsoft::WRL::ComPtr<IDXGISwapChain3> before_swap = t1.swap_chain;
+            Microsoft::WRL::ComPtr<ID3D12Resource> before_bb = t1.back_buffers[0];
+            ctx.set_test_sync_fault(wde::D3D12DeviceContext::TestSyncFault::kSignal);
+            log.clear();
+            err.clear();
+            std::vector<wde::SwapChainTarget*> one_target{ &t1 };
+            const bool recovered = ctx.recover_all_targets(WDE_ADAPTER_FORCE_WARP, one_target, err);
+            check(!recovered && err.find("synchronization failed") != std::string::npos,
+                  "recovery aborts when GPU drain synchronization fails");
+            check(!ctx.is_device_lost(),
+                  "failed recovery drain does not mark device lost");
+            check(t1.swap_chain == before_swap && t1.back_buffers[0] == before_bb,
+                  "failed recovery drain leaves target resources untouched");
+            check(log_contains(log, wde::kLogError, "aborting before resource teardown"),
+                  "recovery logs explicit teardown abort on unresolved sync");
+            ctx.set_test_sync_fault(wde::D3D12DeviceContext::TestSyncFault::kNone);
+            check(ctx.drain_gpu() == wde::GpuSyncResult::kComplete,
+                  "drain succeeds after clearing recovery drain fault");
+        }
+
+        if (t1_ok && t2_ok) {
+            // Tear down t1's single-target resources before creating a clean pair.
+            ctx.drain_gpu();
+            ctx.destroy_target_resources(&t1);
+
+            const bool pair_ok = create_test_target(ctx, hwnd, t1) && create_test_target(ctx, hwnd2, t2);
+            check(pair_ok, "two recovery test targets created");
+            if (pair_ok) {
+                // Leave target 1 valid so it rebuilds first; corrupt target 2's HWND so rebuilding it fails.
+                t2.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
+                log.clear();
+                err.clear();
+                std::vector<wde::SwapChainTarget*> both{ &t1, &t2 };
+                bool recovered = ctx.recover_all_targets(WDE_ADAPTER_FORCE_WARP, both, err);
+                check(!recovered && !err.empty(),
+                      "multi-target recovery fails when rebuilding second target fails");
+                check(!t1.swap_chain && !t1.back_buffers[0] && t1.dirty,
+                      "recovery failure rolls back the previously rebuilt first target");
+                check(!t2.swap_chain && !t2.back_buffers[0],
+                      "recovery failure leaves the failed second target without resources");
+
+                t2.hwnd = hwnd2;
+                err.clear();
+                recovered = ctx.recover_all_targets(WDE_ADAPTER_FORCE_WARP, both, err);
+                check(recovered && err.empty(),
+                      "second recovery attempt succeeds after partial rebuild rollback");
+                check(t1.swap_chain && t1.back_buffers[0] && t2.swap_chain && t2.back_buffers[0],
+                      "both targets are rebuilt after recovery retry");
+                check(!ctx.is_device_lost(), "recovery retry clears device-lost state");
+                err.clear();
+                check(ctx.present_target(&t1, 0, err) == WDE_OK &&
+                      ctx.present_target(&t2, 0, err) == WDE_OK,
+                      "both rebuilt targets present after recovery retry");
+                check(ctx.drain_gpu() == wde::GpuSyncResult::kComplete,
+                      "GPU drains before multi-target teardown");
+                ctx.destroy_target_resources(&t1);
+                ctx.destroy_target_resources(&t2);
+            }
+        }
+    }
+
+    // Recovery drain handling: uninitialized vs confirmed-lost states.
     ctx.shutdown();
     log.clear();
     err.clear();
@@ -406,8 +518,8 @@ int main() {
     bool recovered = ctx.recover_all_targets(WDE_ADAPTER_FORCE_WARP, no_targets, err);
     check(recovered && err.empty(), "recovery from stopped backend succeeds with no targets");
     check(log_contains(log, wde::kLogWarn,
-                       "recover_all_targets: GPU drain failed (backend not initialized); rebuilding from scratch"),
-          "recovery logs explicit warning for failed drain on uninitialized backend");
+                       "recover_all_targets: backend not initialized; rebuilding from scratch without GPU drain"),
+          "recovery logs explicit uninitialized outcome");
     check(!ctx.is_device_lost(), "recovery clears device-lost state after reinitializing");
 
     ctx.shutdown();
@@ -417,11 +529,24 @@ int main() {
     recovered = ctx.recover_all_targets(WDE_ADAPTER_FORCE_WARP, no_targets, err);
     check(recovered && err.empty(), "recovery from device-lost backend succeeds with no targets");
     check(log_contains(log, wde::kLogWarn,
-                       "recover_all_targets: GPU drain failed (device lost); continuing with teardown"),
-          "recovery logs explicit warning for failed drain on lost device");
+                       "recover_all_targets: device removal confirmed; abandoning old-device resources and rebuilding"),
+          "recovery logs confirmed device-removal outcome");
     check(!ctx.is_device_lost(), "recovery resets device-lost state after rebuilding");
 
-    ctx.shutdown();
+    // shutdown() must not perform ordinary resource release when synchronization is unresolved.
+    ctx.set_test_sync_fault(wde::D3D12DeviceContext::TestSyncFault::kSignal);
+    log.clear();
+    const wde::GpuSyncResult shutdown_result = ctx.shutdown();
+    check(shutdown_result == wde::GpuSyncResult::kSyncFailed,
+          "shutdown returns synchronization failure without confirmed device loss");
+    check(!ctx.is_device_lost(), "shutdown sync failure does not mark device lost");
+    check(log_contains(log, wde::kLogError, "abandoning GPU resources without release"),
+          "shutdown abandons GPU resources safely when drain fails");
+    ctx.set_test_sync_fault(wde::D3D12DeviceContext::TestSyncFault::kNone);
+    check(ctx.shutdown() == wde::GpuSyncResult::kNotInitialized,
+          "subsequent shutdown reports not initialized after abandonment");
+
+    if (hwnd2 != nullptr) DestroyWindow(hwnd2);
     DestroyWindow(hwnd);
 
     if (g_failures > 0) {

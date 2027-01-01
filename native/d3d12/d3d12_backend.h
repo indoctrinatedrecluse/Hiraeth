@@ -110,8 +110,8 @@ public:
     ~D3D12DeviceContext() override;
 
     bool initialize(uint32_t adapter_flags, LogRing* log, std::string& err_out) override;
-    void shutdown() override;
-    bool drain_gpu() override;
+    GpuSyncResult shutdown() override;
+    GpuSyncResult drain_gpu() override;
 
     uint32_t capabilities() const override;
     bool is_device_lost() const override { return device_lost_; }
@@ -139,6 +139,11 @@ public:
 
     bool recover_all_targets(uint32_t adapter_flags, const std::vector<SwapChainTarget*>& targets, std::string& err_out) override;
 
+#ifdef WDE_BACKEND_TESTING
+    enum class TestSyncFault { kNone, kSignal, kSetEventOnCompletion, kWait };
+    void set_test_sync_fault(TestSyncFault fault) { test_sync_fault_ = fault; }
+#endif
+
 private:
     bool create_pipelines(std::string& err_out);
     bool create_atlas_gpu_resources(std::string& err_out);
@@ -150,7 +155,10 @@ private:
     bool ensure_instance_capacity(SwapChainTarget* target, uint32_t needed, std::string& err_out);
     uint32_t upload_bytes_for_capacity(uint32_t capacity) const;
     bool commit_composition_locked(bool force, const char* op, std::string& err_out);
-    bool wait_for_fence(uint64_t value, std::string& err_out);
+    GpuSyncResult wait_for_fence(uint64_t value, std::string& err_out);
+    bool device_removal_confirmed(HRESULT hr) const;
+    void abandon_target_gpu_resources(SwapChainTarget* target);
+    void abandon_context_gpu_resources();
     void log_msg(uint32_t level, const std::string& msg) const;
     uint32_t alloc_texture_slot();
     void free_texture_slot(uint32_t slot);
@@ -161,7 +169,11 @@ private:
     LogRing* log_ = nullptr;
     bool debug_enabled_ = false;
     bool device_lost_ = false;
+    bool gpu_sync_unresolved_ = false;
     bool is_warp_ = false;
+#ifdef WDE_BACKEND_TESTING
+    TestSyncFault test_sync_fault_ = TestSyncFault::kNone;
+#endif
     std::string adapter_name_;
 
     Microsoft::WRL::ComPtr<IDXGIFactory6> dxgi_factory_;

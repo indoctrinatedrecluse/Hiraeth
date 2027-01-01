@@ -1,0 +1,145 @@
+// sailfin/app/src/scheduler.sfn
+// Tick scheduling, sensor/animation coordination, and event-driven wake timing.
+
+import {
+    sys_monotonic_ms,
+    sys_get_local_time,
+    sys_get_metrics,
+    sys_get_battery,
+    sys_get_network_kbps,
+    plugins_min_refresh_ms,
+    plugin_check_hot_reload,
+    registry_tick_and_render,
+    host_wait_for_work
+} from "./native_abi";
+import {
+    HostSession,
+    RuntimeBuffers,
+    write_u8
+} from "./host_lifecycle";
+import { anim_lerp_step, anim_is_settled } from "./anim";
+import {
+    BuiltinWidgets,
+    builtin_widgets_render_animation,
+    builtin_widgets_tick_pomodoro,
+    builtin_widgets_tick_render
+} from "./builtin_widgets";
+
+struct SchedulerState {
+    anim_active: boolean;
+    last_anim_ms: i64;
+    target_cpu: f64;
+    target_ram: f64;
+    target_bat: f64;
+    disp_cpu: f64;
+    disp_ram: f64;
+    disp_bat: f64;
+    sample_head: i32;
+    running: boolean;
+    last_sec: i32;
+    next_tick_ms: i64;
+}
+
+fn scheduler_init(bufs: RuntimeBuffers) -> SchedulerState {
+    let _ = sys_get_local_time(bufs.yr_p as *i32, bufs.mo_p as *i32, bufs.dy_p as *i32, bufs.hr_p as *i32, bufs.mn_p as *i32, bufs.sc_p as *i32, bufs.ms_p as *i32);
+    let _ = sys_get_metrics(bufs.cpu_p as *i32, bufs.rmp_p as *i32, bufs.rmu_p as *i32, bufs.rmt_p as *i32);
+    let _ = sys_get_battery(bufs.bat_p as *i32, bufs.chg_p as *i32, bufs.hbt_p as *i32);
+    let _ = sys_get_network_kbps(bufs.ndn_p as *i32, bufs.nup_p as *i32);
+
+    let target_cpu: f64 = sailfin_intrinsic_pointer_read_i32(bufs.cpu_p) as f64;
+    let target_ram: f64 = sailfin_intrinsic_pointer_read_i32(bufs.rmp_p) as f64;
+    let target_bat: f64 = sailfin_intrinsic_pointer_read_i32(bufs.bat_p) as f64;
+    return SchedulerState {
+        anim_active: false,
+        last_anim_ms: 0,
+        target_cpu: target_cpu,
+        target_ram: target_ram,
+        target_bat: target_bat,
+        disp_cpu: target_cpu,
+        disp_ram: target_ram,
+        disp_bat: target_bat,
+        sample_head: 0,
+        running: true,
+        last_sec: -1,
+        next_tick_ms: 0
+    };
+}
+
+fn scheduler_step_animation(session: HostSession, w: BuiltinWidgets, bufs: RuntimeBuffers, s: SchedulerState, now_ms: i64) {
+    // Smooth one-shot animation step (frame-rate gated at ~30 ms; stops once settled).
+    if s.anim_active && (now_ms - s.last_anim_ms) >= 30 {
+        s.last_anim_ms = now_ms;
+        s.disp_cpu = anim_lerp_step(s.disp_cpu, s.target_cpu, 0.28, 0.25);
+        s.disp_ram = anim_lerp_step(s.disp_ram, s.target_ram, 0.28, 0.25);
+        s.disp_bat = anim_lerp_step(s.disp_bat, s.target_bat, 0.28, 0.25);
+        builtin_widgets_render_animation(session, w, bufs, s.disp_cpu, s.disp_ram, s.disp_bat, s.sample_head);
+        if anim_is_settled(s.disp_cpu, s.target_cpu, 0.25) &&
+           anim_is_settled(s.disp_ram, s.target_ram, 0.25) &&
+           anim_is_settled(s.disp_bat, s.target_bat, 0.25) {
+            s.disp_cpu = s.target_cpu;
+            s.disp_ram = s.target_ram;
+            s.disp_bat = s.target_bat;
+            s.anim_active = false;
+        }
+    }
+}
+
+fn scheduler_step_tick(session: HostSession, w: BuiltinWidgets, bufs: RuntimeBuffers, s: SchedulerState, now_ms: i64) {
+    if now_ms >= s.next_tick_ms {
+        let _ = sys_get_local_time(bufs.yr_p as *i32, bufs.mo_p as *i32, bufs.dy_p as *i32, bufs.hr_p as *i32, bufs.mn_p as *i32, bufs.sc_p as *i32, bufs.ms_p as *i32);
+        let cur_sec: i32 = sailfin_intrinsic_pointer_read_i32(bufs.sc_p);
+        let cur_ms: i32 = sailfin_intrinsic_pointer_read_i32(bufs.ms_p);
+        let min_plug_ms: i32 = plugins_min_refresh_ms(session.host);
+        let mut next_wait: i64 = (1000 - (cur_ms as i64)) + 5;
+        if next_wait < 20 { next_wait = 20; }
+        if next_wait > (min_plug_ms as i64) { next_wait = min_plug_ms as i64; }
+        s.next_tick_ms = now_ms + next_wait;
+        if cur_sec != s.last_sec {
+            s.last_sec = cur_sec;
+            let _ = plugin_check_hot_reload(session.host);
+            let _ = sys_get_metrics(bufs.cpu_p as *i32, bufs.rmp_p as *i32, bufs.rmu_p as *i32, bufs.rmt_p as *i32);
+            let _ = sys_get_battery(bufs.bat_p as *i32, bufs.chg_p as *i32, bufs.hbt_p as *i32);
+            let _ = sys_get_network_kbps(bufs.ndn_p as *i32, bufs.nup_p as *i32);
+
+            let cur_cpu: i32 = sailfin_intrinsic_pointer_read_i32(bufs.cpu_p);
+            s.target_cpu = cur_cpu as f64;
+            s.target_ram = sailfin_intrinsic_pointer_read_i32(bufs.rmp_p) as f64;
+            s.target_bat = sailfin_intrinsic_pointer_read_i32(bufs.bat_p) as f64;
+            if !anim_is_settled(s.disp_cpu, s.target_cpu, 0.25) ||
+               !anim_is_settled(s.disp_ram, s.target_ram, 0.25) ||
+               !anim_is_settled(s.disp_bat, s.target_bat, 0.25) {
+                if !s.anim_active {
+                    s.last_anim_ms = now_ms;
+                }
+                s.anim_active = true;
+            }
+
+            write_u8(bufs.samples, s.sample_head, cur_cpu as u8);
+            s.sample_head = (s.sample_head + 1) % bufs.sample_cap;
+
+            builtin_widgets_tick_pomodoro(session, w, now_ms);
+            builtin_widgets_tick_render(session, w, bufs, cur_cpu, cur_sec, s.disp_cpu, s.disp_ram, s.disp_bat, s.sample_head);
+        }
+        // Render plugins on the scheduler tick; per-plugin refresh_ms throttles actual presents.
+        let _ = registry_tick_and_render(session.host);
+    }
+}
+
+fn scheduler_wait_for_work(session: HostSession, s: SchedulerState) {
+    let wake_now_ms: i64 = sys_monotonic_ms();
+    let mut wake_delay: i64 = 0;
+    if s.next_tick_ms > wake_now_ms {
+        wake_delay = s.next_tick_ms - wake_now_ms;
+    }
+    if wake_delay > 1005 { wake_delay = 1005; }
+    if s.anim_active {
+        let mut anim_rem: i64 = 0;
+        if (s.last_anim_ms + 30) > wake_now_ms {
+            anim_rem = (s.last_anim_ms + 30) - wake_now_ms;
+        }
+        if anim_rem < wake_delay { wake_delay = anim_rem; }
+    }
+    if wake_delay > 0 {
+        let _ = host_wait_for_work(session.host, wake_delay as i32);
+    }
+}

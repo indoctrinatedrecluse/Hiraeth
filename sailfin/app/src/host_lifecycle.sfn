@@ -1,0 +1,276 @@
+// sailfin/app/src/host_lifecycle.sfn
+// Host lifecycle, shared UTF-8/scratch helpers, and shutdown ordering.
+
+import { int_to_string } from "sfn/strings";
+import {
+    alloc_bytes,
+    free_bytes,
+    host_create,
+    host_query_caps,
+    host_get_adapter_name_utf8,
+    host_pop_log_utf8,
+    last_error_utf8,
+    host_destroy,
+    host_get_wait_stats,
+    window_set_snap_enabled,
+    scene_create,
+    scene_destroy,
+    state_load,
+    sys_get_state_path_utf8,
+    sys_get_exe_dir_utf8,
+    sys_get_arg_count,
+    sys_get_arg_utf8,
+    sys_is_dark_mode,
+    tray_shutdown,
+    manager_destroy
+} from "./native_abi";
+
+extern fn sfn_str_from_byte(b: i64) -> *u8;
+extern fn sfn_str_read_byte(s: *u8, idx: i64) -> i64;
+
+struct HostSession {
+    host: *u8;
+    scene: *u8;
+    ptr_slot: *u8;
+    adapter: string;
+    state_path: string;
+    state_writable: boolean;
+    win_flags: i32;
+    failed_rc: i32;
+}
+
+fn buf_to_string(buf: *u8, len: i32) -> string {
+    let mut out: string = "";
+    let mut i: i32 = 0;
+    loop {
+        if i >= len { break; }
+        let b: i64 = sfn_str_read_byte(buf, i as i64);
+        if b == 0 { break; }
+        out = out + (sfn_str_from_byte(b) as string);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn write_u8(base: *u8, idx: i32, val: u8) {
+    let slot: *u8 = base + idx;
+    *slot = val;
+}
+
+fn get_last_error(host: *u8) -> string {
+    let buf: *u8 = alloc_bytes(512);
+    let len_slot: *u8 = alloc_bytes(4);
+    let _ = last_error_utf8(host, buf, 512, len_slot as *i32);
+    let msg: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
+    free_bytes(len_slot); free_bytes(buf);
+    return msg;
+}
+
+fn get_adapter_name(host: *u8) -> string {
+    let buf: *u8 = alloc_bytes(256);
+    let len_slot: *u8 = alloc_bytes(4);
+    let _ = host_get_adapter_name_utf8(host, buf, 256, len_slot as *i32);
+    let name: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
+    free_bytes(len_slot); free_bytes(buf);
+    return name;
+}
+
+fn get_state_path() -> string {
+    let buf: *u8 = alloc_bytes(512);
+    let len_slot: *u8 = alloc_bytes(4);
+    let _ = sys_get_state_path_utf8(buf, 512, len_slot as *i32);
+    let path: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
+    free_bytes(len_slot); free_bytes(buf);
+    return path;
+}
+
+fn get_exe_dir() -> string {
+    let buf: *u8 = alloc_bytes(512);
+    let len_slot: *u8 = alloc_bytes(4);
+    let _ = sys_get_exe_dir_utf8(buf, 512, len_slot as *i32);
+    let dir: string = buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot));
+    free_bytes(len_slot); free_bytes(buf);
+    return dir;
+}
+
+fn has_arg(target: string) -> boolean {
+    let argc: i32 = sys_get_arg_count();
+    let buf: *u8 = alloc_bytes(256);
+    let len_slot: *u8 = alloc_bytes(4);
+    let mut i: i32 = 1;
+    let mut found: boolean = false;
+    loop {
+        if i >= argc { break; }
+        if sys_get_arg_utf8(i, buf, 256, len_slot as *i32) == 0 {
+            if buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_slot)) == target {
+                found = true;
+                break;
+            }
+        }
+        i = i + 1;
+    }
+    free_bytes(len_slot); free_bytes(buf);
+    return found;
+}
+
+fn assert_ok(label: string, rc: i32, host: *u8) -> boolean ![io] {
+    if rc == 0 {
+        print.info("  [OK] " + label);
+        return true;
+    }
+    print.err("  [FAIL] " + label + " rc=" + int_to_string(rc as i64) + " err=" + get_last_error(host));
+    return false;
+}
+
+fn drain_logs(host: *u8) -> i32 ![io] {
+    let lvl_p: *u8 = alloc_bytes(4);
+    let len_p: *u8 = alloc_bytes(4);
+    let buf: *u8 = alloc_bytes(512);
+    let mut count: i32 = 0;
+    loop {
+        if host_pop_log_utf8(host, lvl_p as *i32, buf, 512, len_p as *i32) != 0 { break; }
+        print("  [native-log] " + buf_to_string(buf, sailfin_intrinsic_pointer_read_i32(len_p)));
+        count = count + 1;
+    }
+    free_bytes(buf); free_bytes(len_p); free_bytes(lvl_p);
+    return count;
+}
+
+fn host_session_start() -> HostSession ![io] {
+    let ptr_slot: *u8 = alloc_bytes(8);
+    let mut session = HostSession {
+        host: 0 as *u8,
+        scene: 0 as *u8,
+        ptr_slot: ptr_slot,
+        adapter: "",
+        state_path: "",
+        state_writable: false,
+        win_flags: 19,
+        failed_rc: 0
+    };
+
+    if host_create(1, ptr_slot as **u8) != 0 {
+        print.err("host_create failed: " + get_last_error(0 as *u8));
+        session.failed_rc = 2;
+        return session;
+    }
+    session.host = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+    session.adapter = get_adapter_name(session.host);
+    print("Adapter: " + session.adapter + " (dark_mode=" + int_to_string(sys_is_dark_mode() as i64) + ", caps=" + int_to_string(host_query_caps(session.host) as i64) + ")");
+
+    let _ = window_set_snap_enabled(session.host, 1);
+
+    session.state_path = get_state_path();
+    let state_load_rc: i32 = state_load(session.host, session.state_path as *u8, session.state_path.length as i32);
+    session.state_writable = state_load_rc == 0;
+    if !session.state_writable {
+        print.err("Warning: existing state file could not be read; preserving it and running with defaults");
+    }
+
+    if !assert_ok("scene_create", scene_create(ptr_slot as **u8), session.host) {
+        session.failed_rc = 3;
+        return session;
+    }
+    session.scene = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
+    return session;
+}
+
+fn host_session_shutdown_ui(session: HostSession) {
+    if session.host != 0 as *u8 {
+        tray_shutdown(session.host);
+        manager_destroy(session.host);
+    }
+}
+
+fn host_session_destroy(session: HostSession) {
+    if session.scene != 0 as *u8 {
+        scene_destroy(session.scene);
+    }
+    if session.host != 0 as *u8 {
+        host_destroy(session.host);
+    }
+    if session.ptr_slot != 0 as *u8 {
+        free_bytes(session.ptr_slot);
+    }
+}
+
+struct RuntimeBuffers {
+    yr_p: *u8; mo_p: *u8; dy_p: *u8;
+    hr_p: *u8; mn_p: *u8; sc_p: *u8; ms_p: *u8;
+    cpu_p: *u8; rmp_p: *u8; rmu_p: *u8; rmt_p: *u8;
+    bat_p: *u8; chg_p: *u8; hbt_p: *u8;
+    ndn_p: *u8; nup_p: *u8;
+    st_pres: *u8; st_draw: *u8; st_gly: *u8; st_upl: *u8;
+    ev_k: *u8; ev_w: *u8;
+    ev_a: *u8; ev_b: *u8; ev_c: *u8; ev_d: *u8;
+    hs_pres: *u8; hs_commits: *u8; hs_coal: *u8;
+    hs_targets: *u8; hs_upload: *u8;
+    ws_waits: *u8; ws_wakes: *u8;
+    ws_timeouts: *u8; ws_waited: *u8;
+    uf_slot: *u8;
+    samples: *u8;
+    sample_cap: i32;
+}
+
+fn print_wait_stats(session: HostSession, bufs: RuntimeBuffers) ![io] {
+    let _ = host_get_wait_stats(session.host, bufs.ws_waits as *i64, bufs.ws_wakes as *i64, bufs.ws_timeouts as *i64, bufs.ws_waited as *i64);
+    let fw_calls: i64 = sailfin_intrinsic_pointer_read_i64(bufs.ws_waits);
+    let fw_wakes: i64 = sailfin_intrinsic_pointer_read_i64(bufs.ws_wakes);
+    let fw_timeouts: i64 = sailfin_intrinsic_pointer_read_i64(bufs.ws_timeouts);
+    let fw_waited: i64 = sailfin_intrinsic_pointer_read_i64(bufs.ws_waited);
+    print("Final wait stats: waits=" + int_to_string(fw_calls) + " wakes=" + int_to_string(fw_wakes) + " timeouts=" + int_to_string(fw_timeouts) + " waited_ms=" + int_to_string(fw_waited));
+}
+
+fn runtime_buffers_alloc() -> RuntimeBuffers {
+    let yr_p: *u8 = alloc_bytes(4); let mo_p: *u8 = alloc_bytes(4); let dy_p: *u8 = alloc_bytes(4);
+    let hr_p: *u8 = alloc_bytes(4); let mn_p: *u8 = alloc_bytes(4); let sc_p: *u8 = alloc_bytes(4); let ms_p: *u8 = alloc_bytes(4);
+    let cpu_p: *u8 = alloc_bytes(4); let rmp_p: *u8 = alloc_bytes(4); let rmu_p: *u8 = alloc_bytes(4); let rmt_p: *u8 = alloc_bytes(4);
+    let bat_p: *u8 = alloc_bytes(4); let chg_p: *u8 = alloc_bytes(4); let hbt_p: *u8 = alloc_bytes(4);
+    let ndn_p: *u8 = alloc_bytes(4); let nup_p: *u8 = alloc_bytes(4);
+    let st_pres: *u8 = alloc_bytes(4); let st_draw: *u8 = alloc_bytes(4); let st_gly: *u8 = alloc_bytes(4); let st_upl: *u8 = alloc_bytes(4);
+    let ev_k: *u8 = alloc_bytes(4); let ev_w: *u8 = alloc_bytes(8);
+    let ev_a: *u8 = alloc_bytes(4); let ev_b: *u8 = alloc_bytes(4); let ev_c: *u8 = alloc_bytes(4); let ev_d: *u8 = alloc_bytes(4);
+    let hs_pres: *u8 = alloc_bytes(4); let hs_commits: *u8 = alloc_bytes(4); let hs_coal: *u8 = alloc_bytes(4);
+    let hs_targets: *u8 = alloc_bytes(4); let hs_upload: *u8 = alloc_bytes(4);
+    let ws_waits: *u8 = alloc_bytes(8); let ws_wakes: *u8 = alloc_bytes(8);
+    let ws_timeouts: *u8 = alloc_bytes(8); let ws_waited: *u8 = alloc_bytes(8);
+    let uf_slot: *u8 = alloc_bytes(4);
+
+    // 24-sample CPU history ring buffer (u8 bytes 0..100).
+    let sample_cap: i32 = 24;
+    let samples: *u8 = alloc_bytes(sample_cap as usize);
+    let mut si: i32 = 0;
+    loop {
+        if si >= sample_cap { break; }
+        write_u8(samples, si, 10);
+        si = si + 1;
+    }
+
+    return RuntimeBuffers {
+        yr_p: yr_p, mo_p: mo_p, dy_p: dy_p,
+        hr_p: hr_p, mn_p: mn_p, sc_p: sc_p, ms_p: ms_p,
+        cpu_p: cpu_p, rmp_p: rmp_p, rmu_p: rmu_p, rmt_p: rmt_p,
+        bat_p: bat_p, chg_p: chg_p, hbt_p: hbt_p,
+        ndn_p: ndn_p, nup_p: nup_p,
+        st_pres: st_pres, st_draw: st_draw, st_gly: st_gly, st_upl: st_upl,
+        ev_k: ev_k, ev_w: ev_w,
+        ev_a: ev_a, ev_b: ev_b, ev_c: ev_c, ev_d: ev_d,
+        hs_pres: hs_pres, hs_commits: hs_commits, hs_coal: hs_coal,
+        hs_targets: hs_targets, hs_upload: hs_upload,
+        ws_waits: ws_waits, ws_wakes: ws_wakes,
+        ws_timeouts: ws_timeouts, ws_waited: ws_waited,
+        uf_slot: uf_slot,
+        samples: samples,
+        sample_cap: sample_cap
+    };
+}
+
+fn runtime_buffers_free(bufs: RuntimeBuffers) {
+    free_bytes(bufs.samples);
+    free_bytes(bufs.uf_slot);
+    free_bytes(bufs.ev_d); free_bytes(bufs.ev_c); free_bytes(bufs.ev_b); free_bytes(bufs.ev_a); free_bytes(bufs.ev_w); free_bytes(bufs.ev_k);
+    free_bytes(bufs.st_upl); free_bytes(bufs.st_gly); free_bytes(bufs.st_draw); free_bytes(bufs.st_pres);
+    free_bytes(bufs.nup_p); free_bytes(bufs.ndn_p); free_bytes(bufs.hbt_p); free_bytes(bufs.chg_p); free_bytes(bufs.bat_p);
+    free_bytes(bufs.rmt_p); free_bytes(bufs.rmu_p); free_bytes(bufs.rmp_p); free_bytes(bufs.cpu_p);
+    free_bytes(bufs.ms_p); free_bytes(bufs.sc_p); free_bytes(bufs.mn_p); free_bytes(bufs.hr_p); free_bytes(bufs.dy_p); free_bytes(bufs.mo_p); free_bytes(bufs.yr_p);
+}

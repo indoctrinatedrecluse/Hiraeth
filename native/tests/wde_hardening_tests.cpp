@@ -552,7 +552,7 @@ int main() {
               "validator rejects trailing garbage after quoted strings");
     }
 
-    // 6b. Behavior scripting contract: [script], element ids, [[zone]] and sandbox.
+    // 6b. Behavior scripting contract: [script], element ids, [[zone]] and capability restrictions.
     {
         const std::string script_manifest =
             "[widget]\nid = \"script-demo\"\nschema_version = 1\n"

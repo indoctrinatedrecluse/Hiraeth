@@ -1,0 +1,371 @@
+// sailfin/app/src/builtin_widgets.sfn
+// First-party widget construction, registration, menus, actions, and rendering.
+
+import {
+    window_create,
+    window_get_id,
+    window_get_dpi_percent,
+    window_set_backdrop,
+    window_clear_menu_items,
+    window_add_menu_item,
+    renderer_attach,
+    renderer_present,
+    renderer_get_stats,
+    renderer_destroy,
+    window_destroy,
+    state_get_user_flags,
+    state_set_user_flags,
+    state_save,
+    sys_monotonic_ms,
+    sys_open_shell_utf8,
+    registry_register_builtin,
+    manager_is_visible,
+    manager_render,
+    host_get_debug_error_count
+} from "./native_abi";
+import {
+    HostSession,
+    RuntimeBuffers,
+    assert_ok
+} from "./host_lifecycle";
+import { render_clock_widget } from "./widgets/clock";
+import { render_sysmon_widget } from "./widgets/sysmon";
+import { render_status_widget } from "./widgets/status";
+import { render_sparkline_widget } from "./widgets/sparkline";
+import { configure_pomodoro_hit_zones, render_pomodoro_widget } from "./widgets/pomodoro";
+import { configure_dock_hit_zones, render_dock_widget } from "./widgets/dock";
+
+struct BuiltinWidgets {
+    win_clock: *u8;
+    ren_clock: *u8;
+    id_clock_win: i64;
+    clock_24h: boolean;
+    clock_secs: boolean;
+    win_sysmon: *u8;
+    ren_sysmon: *u8;
+    win_status: *u8;
+    ren_status: *u8;
+    win_spark: *u8;
+    ren_spark: *u8;
+    win_pomo: *u8;
+    ren_pomo: *u8;
+    id_pomo_win: i64;
+    pomo_running: boolean;
+    pomo_is_break: boolean;
+    pomo_total_sec: i32;
+    pomo_remain_sec: i32;
+    pomo_end_ms: i64;
+    win_dock: *u8;
+    ren_dock: *u8;
+    id_dock_win: i64;
+    failed_rc: i32;
+}
+
+fn rebuild_clock_menu(win: *u8, use_24h: boolean, show_seconds: boolean) {
+    let _ = window_clear_menu_items(win);
+    let l1: string = "24-Hour Format";
+    let l2: string = "Show Seconds";
+    let mut c1: i32 = 0; if use_24h { c1 = 1; }
+    let mut c2: i32 = 0; if show_seconds { c2 = 1; }
+    let _ = window_add_menu_item(win, 7001, l1 as *u8, l1.length as i32, c1);
+    let _ = window_add_menu_item(win, 7002, l2 as *u8, l2.length as i32, c2);
+}
+
+fn rebuild_pomodoro_menu(win: *u8, running: boolean, is_break: boolean) {
+    let _ = window_clear_menu_items(win);
+    let mut l1: string = "Start Timer";
+    let mut c1: i32 = 0;
+    if running { l1 = "Pause Timer"; c1 = 1; }
+    let l2: string = "Reset Timer";
+    let l3: string = "Short Break Mode (5m)";
+    let mut c3: i32 = 0;
+    if is_break { c3 = 1; }
+    let _ = window_add_menu_item(win, 8101, l1 as *u8, l1.length as i32, c1);
+    let _ = window_add_menu_item(win, 8102, l2 as *u8, l2.length as i32, 0);
+    let _ = window_add_menu_item(win, 8103, l3 as *u8, l3.length as i32, c3);
+}
+
+fn pack_clock_flags(use_24h: boolean, show_seconds: boolean) -> i32 {
+    let mut bits: i32 = 0;
+    if use_24h { bits = bits + 1; }
+    if show_seconds { bits = bits + 2; }
+    return bits;
+}
+
+fn launch_dock_item(zone_id: i32) {
+    if zone_id == 8201 {
+        let tgt: string = "explorer.exe";
+        let _ = sys_open_shell_utf8(tgt as *u8, tgt.length as i32);
+    } else if zone_id == 8202 {
+        let tgt: string = "notepad.exe";
+        let _ = sys_open_shell_utf8(tgt as *u8, tgt.length as i32);
+    } else if zone_id == 8203 {
+        let tgt: string = "calc.exe";
+        let _ = sys_open_shell_utf8(tgt as *u8, tgt.length as i32);
+    } else if zone_id == 8204 {
+        let tgt: string = "ms-settings:";
+        let _ = sys_open_shell_utf8(tgt as *u8, tgt.length as i32);
+    }
+}
+
+fn builtin_widgets_create(session: HostSession, bufs: RuntimeBuffers) -> BuiltinWidgets ![io] {
+    let mut w = BuiltinWidgets {
+        win_clock: 0 as *u8, ren_clock: 0 as *u8, id_clock_win: 0, clock_24h: true, clock_secs: true,
+        win_sysmon: 0 as *u8, ren_sysmon: 0 as *u8,
+        win_status: 0 as *u8, ren_status: 0 as *u8,
+        win_spark: 0 as *u8, ren_spark: 0 as *u8,
+        win_pomo: 0 as *u8, ren_pomo: 0 as *u8, id_pomo_win: 0,
+        pomo_running: false, pomo_is_break: false,
+        pomo_total_sec: 1500, pomo_remain_sec: 1500, pomo_end_ms: 0,
+        win_dock: 0 as *u8, ren_dock: 0 as *u8, id_dock_win: 0,
+        failed_rc: 0
+    };
+
+    // TRANSPARENT(1) | DESKTOP_ZORDER(2) | DRAGGABLE(16) = 19.
+    // Built-in widgets have fixed logical dimensions, so they are not RESIZABLE.
+    let win_flags: i32 = session.win_flags;
+    let t_clock: string = "Hiraeth Clock";
+    let t_sysmon: string = "Hiraeth Metrics";
+    let t_status: string = "Hiraeth Status";
+    let t_spark: string = "Hiraeth Telemetry";
+    let t_pomo: string = "Hiraeth Focus Timer";
+    let t_dock: string = "Hiraeth App Dock";
+
+    if !assert_ok("window_create(Clock)", window_create(session.host, 40, 40, 320, 148, win_flags, t_clock as *u8, t_clock.length as i32, session.ptr_slot as **u8), session.host) { w.failed_rc = 4; return w; }
+    w.win_clock = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+    w.id_clock_win = window_get_id(w.win_clock);
+    if !assert_ok("renderer_attach(Clock)", renderer_attach(session.host, w.win_clock, session.ptr_slot as **u8), session.host) { w.failed_rc = 5; return w; }
+    w.ren_clock = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+
+    // Restore persisted Clock preferences (user_flags: bit 0 = 24h, bit 1 = show_seconds).
+    let id_c: string = "clock";
+    if state_get_user_flags(session.host, id_c as *u8, id_c.length as i32, bufs.uf_slot as *i32) == 0 {
+        let saved_uf: i32 = sailfin_intrinsic_pointer_read_i32(bufs.uf_slot);
+        w.clock_24h = (saved_uf % 2) != 0;
+        w.clock_secs = ((saved_uf / 2) % 2) != 0;
+    }
+    rebuild_clock_menu(w.win_clock, w.clock_24h, w.clock_secs);
+
+    if !assert_ok("window_create(SysMon)", window_create(session.host, 40, 280, 320, 132, win_flags, t_sysmon as *u8, t_sysmon.length as i32, session.ptr_slot as **u8), session.host) { w.failed_rc = 6; return w; }
+    w.win_sysmon = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+    if !assert_ok("renderer_attach(SysMon)", renderer_attach(session.host, w.win_sysmon, session.ptr_slot as **u8), session.host) { w.failed_rc = 7; return w; }
+    w.ren_sysmon = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+
+    if !assert_ok("window_create(Status)", window_create(session.host, 40, 496, 320, 110, win_flags, t_status as *u8, t_status.length as i32, session.ptr_slot as **u8), session.host) { w.failed_rc = 8; return w; }
+    w.win_status = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+    if !assert_ok("renderer_attach(Status)", renderer_attach(session.host, w.win_status, session.ptr_slot as **u8), session.host) { w.failed_rc = 9; return w; }
+    w.ren_status = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+
+    if !assert_ok("window_create(Sparkline)", window_create(session.host, 40, 680, 320, 146, win_flags, t_spark as *u8, t_spark.length as i32, session.ptr_slot as **u8), session.host) { w.failed_rc = 10; return w; }
+    w.win_spark = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+    let _ = window_set_backdrop(w.win_spark, 1);  // Win11 Acrylic backdrop
+    if !assert_ok("renderer_attach(Sparkline)", renderer_attach(session.host, w.win_spark, session.ptr_slot as **u8), session.host) { w.failed_rc = 11; return w; }
+    w.ren_spark = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+
+    if !assert_ok("window_create(Pomodoro)", window_create(session.host, 390, 40, 280, 136, win_flags, t_pomo as *u8, t_pomo.length as i32, session.ptr_slot as **u8), session.host) { w.failed_rc = 12; return w; }
+    w.win_pomo = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+    w.id_pomo_win = window_get_id(w.win_pomo);
+    configure_pomodoro_hit_zones(w.win_pomo);
+    rebuild_pomodoro_menu(w.win_pomo, w.pomo_running, w.pomo_is_break);
+    if !assert_ok("renderer_attach(Pomodoro)", renderer_attach(session.host, w.win_pomo, session.ptr_slot as **u8), session.host) { w.failed_rc = 13; return w; }
+    w.ren_pomo = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+
+    if !assert_ok("window_create(Dock)", window_create(session.host, 390, 200, 320, 72, win_flags, t_dock as *u8, t_dock.length as i32, session.ptr_slot as **u8), session.host) { w.failed_rc = 14; return w; }
+    w.win_dock = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+    w.id_dock_win = window_get_id(w.win_dock);
+    let _ = window_set_backdrop(w.win_dock, 1);  // Win11 Acrylic backdrop
+    configure_dock_hit_zones(w.win_dock);
+    if !assert_ok("renderer_attach(Dock)", renderer_attach(session.host, w.win_dock, session.ptr_slot as **u8), session.host) { w.failed_rc = 15; return w; }
+    w.ren_dock = sailfin_intrinsic_pointer_read_i64(session.ptr_slot) as *u8;
+
+    let nm_c: string = "System Clock";
+    let id_s: string = "sysmon";    let nm_s: string = "System Metrics";
+    let id_d: string = "status";    let nm_d: string = "Host Diagnostics";
+    let id_g: string = "sparkline"; let nm_g: string = "Live Telemetry";
+    let id_p: string = "pomodoro";  let nm_p: string = "Focus Timer";
+    let id_k: string = "dock";      let nm_k: string = "App Dock";
+    let _ = registry_register_builtin(session.host, id_c as *u8, id_c.length as i32, nm_c as *u8, nm_c.length as i32, w.win_clock, w.ren_clock, 40, 40);
+    let _ = registry_register_builtin(session.host, id_s as *u8, id_s.length as i32, nm_s as *u8, nm_s.length as i32, w.win_sysmon, w.ren_sysmon, 40, 280);
+    let _ = registry_register_builtin(session.host, id_d as *u8, id_d.length as i32, nm_d as *u8, nm_d.length as i32, w.win_status, w.ren_status, 40, 496);
+    let _ = registry_register_builtin(session.host, id_g as *u8, id_g.length as i32, nm_g as *u8, nm_g.length as i32, w.win_spark, w.ren_spark, 40, 680);
+    let _ = registry_register_builtin(session.host, id_p as *u8, id_p.length as i32, nm_p as *u8, nm_p.length as i32, w.win_pomo, w.ren_pomo, 390, 40);
+    let _ = registry_register_builtin(session.host, id_k as *u8, id_k.length as i32, nm_k as *u8, nm_k.length as i32, w.win_dock, w.ren_dock, 390, 200);
+    return w;
+}
+
+fn builtin_widgets_shutdown(w: BuiltinWidgets) {
+    if w.ren_dock != 0 as *u8 { renderer_destroy(w.ren_dock); }
+    if w.ren_pomo != 0 as *u8 { renderer_destroy(w.ren_pomo); }
+    if w.ren_spark != 0 as *u8 { renderer_destroy(w.ren_spark); }
+    if w.ren_status != 0 as *u8 { renderer_destroy(w.ren_status); }
+    if w.ren_sysmon != 0 as *u8 { renderer_destroy(w.ren_sysmon); }
+    if w.ren_clock != 0 as *u8 { renderer_destroy(w.ren_clock); }
+    if w.win_dock != 0 as *u8 { window_destroy(w.win_dock); }
+    if w.win_pomo != 0 as *u8 { window_destroy(w.win_pomo); }
+    if w.win_spark != 0 as *u8 { window_destroy(w.win_spark); }
+    if w.win_status != 0 as *u8 { window_destroy(w.win_status); }
+    if w.win_sysmon != 0 as *u8 { window_destroy(w.win_sysmon); }
+    if w.win_clock != 0 as *u8 { window_destroy(w.win_clock); }
+}
+
+fn builtin_widgets_render_initial(session: HostSession, w: BuiltinWidgets, bufs: RuntimeBuffers, disp_cpu: f64, disp_ram: f64, disp_bat: f64) {
+    let dpi0: i32 = window_get_dpi_percent(w.win_clock);
+
+    let _ = render_clock_widget(session.scene, w.ren_clock,
+        sailfin_intrinsic_pointer_read_i32(bufs.yr_p), sailfin_intrinsic_pointer_read_i32(bufs.mo_p), sailfin_intrinsic_pointer_read_i32(bufs.dy_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.hr_p), sailfin_intrinsic_pointer_read_i32(bufs.mn_p), sailfin_intrinsic_pointer_read_i32(bufs.sc_p),
+        w.clock_24h, w.clock_secs);
+    let _ = renderer_present(w.ren_clock, 0);
+
+    let _ = render_sysmon_widget(session.scene, w.ren_sysmon,
+        sailfin_intrinsic_pointer_read_i32(bufs.cpu_p), sailfin_intrinsic_pointer_read_i32(bufs.rmp_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.rmu_p), sailfin_intrinsic_pointer_read_i32(bufs.rmt_p),
+        disp_cpu, disp_ram);
+    let _ = renderer_present(w.ren_sysmon, 0);
+
+    let _ = render_sparkline_widget(session.scene, w.ren_spark, bufs.samples, bufs.sample_cap, 0,
+        sailfin_intrinsic_pointer_read_i32(bufs.cpu_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.ndn_p), sailfin_intrinsic_pointer_read_i32(bufs.nup_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.bat_p), disp_bat,
+        sailfin_intrinsic_pointer_read_i32(bufs.chg_p), sailfin_intrinsic_pointer_read_i32(bufs.hbt_p));
+    let _ = renderer_present(w.ren_spark, 0);
+
+    let _ = render_pomodoro_widget(session.scene, w.ren_pomo, w.pomo_remain_sec, w.pomo_total_sec, w.pomo_running, w.pomo_is_break);
+    let _ = renderer_present(w.ren_pomo, 0);
+
+    let _ = render_dock_widget(session.scene, w.ren_dock);
+    let _ = renderer_present(w.ren_dock, 0);
+
+    let _ = renderer_get_stats(w.ren_clock, bufs.st_pres as *i32, bufs.st_draw as *i32, bufs.st_gly as *i32, bufs.st_upl as *i32);
+    let _ = render_status_widget(session.scene, w.ren_status, session.adapter, dpi0,
+        sailfin_intrinsic_pointer_read_i32(bufs.st_pres), sailfin_intrinsic_pointer_read_i32(bufs.st_gly),
+        host_get_debug_error_count(session.host));
+    let _ = renderer_present(w.ren_status, 0);
+}
+
+fn builtin_widgets_render_animation(session: HostSession, w: BuiltinWidgets, bufs: RuntimeBuffers, disp_cpu: f64, disp_ram: f64, disp_bat: f64, sample_head: i32) {
+    let _ = render_sysmon_widget(session.scene, w.ren_sysmon,
+        sailfin_intrinsic_pointer_read_i32(bufs.cpu_p), sailfin_intrinsic_pointer_read_i32(bufs.rmp_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.rmu_p), sailfin_intrinsic_pointer_read_i32(bufs.rmt_p),
+        disp_cpu, disp_ram);
+    let _ = renderer_present(w.ren_sysmon, 0);
+    let _ = render_sparkline_widget(session.scene, w.ren_spark, bufs.samples, bufs.sample_cap, sample_head,
+        sailfin_intrinsic_pointer_read_i32(bufs.cpu_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.ndn_p), sailfin_intrinsic_pointer_read_i32(bufs.nup_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.bat_p), disp_bat,
+        sailfin_intrinsic_pointer_read_i32(bufs.chg_p), sailfin_intrinsic_pointer_read_i32(bufs.hbt_p));
+    let _ = renderer_present(w.ren_spark, 0);
+}
+
+fn builtin_widgets_render_pomodoro(session: HostSession, w: BuiltinWidgets) {
+    let _ = render_pomodoro_widget(session.scene, w.ren_pomo, w.pomo_remain_sec, w.pomo_total_sec, w.pomo_running, w.pomo_is_break);
+    let _ = renderer_present(w.ren_pomo, 0);
+}
+
+fn builtin_widgets_refresh_pomodoro(session: HostSession, w: BuiltinWidgets) {
+    rebuild_pomodoro_menu(w.win_pomo, w.pomo_running, w.pomo_is_break);
+    builtin_widgets_render_pomodoro(session, w);
+}
+
+fn builtin_widgets_refresh_dock(session: HostSession, w: BuiltinWidgets) {
+    let _ = render_dock_widget(session.scene, w.ren_dock);
+    let _ = renderer_present(w.ren_dock, 0);
+}
+
+fn builtin_widgets_handle_clock_menu(session: HostSession, w: BuiltinWidgets, ea: i32) {
+    if ea == 7001 { w.clock_24h = !w.clock_24h; }
+    if ea == 7002 { w.clock_secs = !w.clock_secs; }
+    rebuild_clock_menu(w.win_clock, w.clock_24h, w.clock_secs);
+    let id_c: string = "clock";
+    let _ = state_set_user_flags(session.host, id_c as *u8, id_c.length as i32, pack_clock_flags(w.clock_24h, w.clock_secs));
+    if session.state_writable {
+        let _ = state_save(session.host, session.state_path as *u8, session.state_path.length as i32);
+    }
+}
+
+fn builtin_widgets_handle_pomodoro_action(session: HostSession, w: BuiltinWidgets, ea: i32) {
+    let pomo_now_ms: i64 = sys_monotonic_ms();
+    if ea == 8001 || ea == 8101 {
+        if !w.pomo_running {
+            w.pomo_running = true;
+            w.pomo_end_ms = pomo_now_ms + ((w.pomo_remain_sec as i64) * 1000);
+        } else {
+            let mut rem_ms: i64 = w.pomo_end_ms - pomo_now_ms;
+            if rem_ms < 0 { rem_ms = 0; }
+            w.pomo_remain_sec = ((rem_ms + 999) / 1000) as i32;
+            w.pomo_running = false;
+            w.pomo_end_ms = 0;
+        }
+    } else if ea == 8002 || ea == 8102 {
+        w.pomo_running = false;
+        w.pomo_end_ms = 0;
+        w.pomo_remain_sec = w.pomo_total_sec;
+    } else if ea == 8003 || ea == 8103 {
+        w.pomo_running = false;
+        w.pomo_end_ms = 0;
+        w.pomo_is_break = !w.pomo_is_break;
+        if w.pomo_is_break { w.pomo_total_sec = 300; } else { w.pomo_total_sec = 1500; }
+        w.pomo_remain_sec = w.pomo_total_sec;
+    }
+    builtin_widgets_refresh_pomodoro(session, w);
+}
+
+fn builtin_widgets_tick_pomodoro(session: HostSession, w: BuiltinWidgets, now_ms: i64) {
+    if w.pomo_running {
+        // Monotonic deadline: if the host is suspended or stalled past pomo_end_ms,
+        // expiration is detected on the next tick and transitions Focus <-> Break cleanly.
+        let mut rem_ms: i64 = w.pomo_end_ms - now_ms;
+        if rem_ms < 0 { rem_ms = 0; }
+        w.pomo_remain_sec = ((rem_ms + 999) / 1000) as i32;
+        if rem_ms <= 0 {
+            // Auto-toggle Focus <-> Break when the monotonic deadline is reached.
+            w.pomo_is_break = !w.pomo_is_break;
+            if w.pomo_is_break { w.pomo_total_sec = 300; } else { w.pomo_total_sec = 1500; }
+            w.pomo_remain_sec = w.pomo_total_sec;
+            w.pomo_running = false;
+            w.pomo_end_ms = 0;
+            rebuild_pomodoro_menu(w.win_pomo, w.pomo_running, w.pomo_is_break);
+        }
+        builtin_widgets_render_pomodoro(session, w);
+    }
+}
+
+fn builtin_widgets_tick_render(
+    session: HostSession,
+    w: BuiltinWidgets,
+    bufs: RuntimeBuffers,
+    cur_cpu: i32,
+    cur_sec: i32,
+    disp_cpu: f64,
+    disp_ram: f64,
+    disp_bat: f64,
+    sample_head: i32
+) {
+    let _ = render_clock_widget(session.scene, w.ren_clock,
+        sailfin_intrinsic_pointer_read_i32(bufs.yr_p), sailfin_intrinsic_pointer_read_i32(bufs.mo_p), sailfin_intrinsic_pointer_read_i32(bufs.dy_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.hr_p), sailfin_intrinsic_pointer_read_i32(bufs.mn_p), cur_sec,
+        w.clock_24h, w.clock_secs);
+    let _ = renderer_present(w.ren_clock, 0);
+
+    let _ = render_sysmon_widget(session.scene, w.ren_sysmon,
+        cur_cpu, sailfin_intrinsic_pointer_read_i32(bufs.rmp_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.rmu_p), sailfin_intrinsic_pointer_read_i32(bufs.rmt_p),
+        disp_cpu, disp_ram);
+    let _ = renderer_present(w.ren_sysmon, 0);
+
+    let _ = render_sparkline_widget(session.scene, w.ren_spark, bufs.samples, bufs.sample_cap, sample_head,
+        cur_cpu, sailfin_intrinsic_pointer_read_i32(bufs.ndn_p), sailfin_intrinsic_pointer_read_i32(bufs.nup_p),
+        sailfin_intrinsic_pointer_read_i32(bufs.bat_p), disp_bat,
+        sailfin_intrinsic_pointer_read_i32(bufs.chg_p), sailfin_intrinsic_pointer_read_i32(bufs.hbt_p));
+    let _ = renderer_present(w.ren_spark, 0);
+
+    let _ = renderer_get_stats(w.ren_clock, bufs.st_pres as *i32, bufs.st_draw as *i32, bufs.st_gly as *i32, bufs.st_upl as *i32);
+    let _ = render_status_widget(session.scene, w.ren_status, session.adapter,
+        window_get_dpi_percent(w.win_status),
+        sailfin_intrinsic_pointer_read_i32(bufs.st_pres),
+        sailfin_intrinsic_pointer_read_i32(bufs.st_gly),
+        host_get_debug_error_count(session.host));
+    let _ = renderer_present(w.ren_status, 0);
+
+    if manager_is_visible(session.host) != 0 { let _ = manager_render(session.host); }
+}

@@ -9,6 +9,16 @@ namespace wde {
 class LogRing;
 struct SwapChainTarget;
 
+// Result of a GPU synchronization primitive (fence wait or queue drain).
+// Only kDeviceLost proves that old-device GPU work has stopped; kSyncFailed
+// leaves completion unknown and callers must not perform ordinary teardown.
+enum class GpuSyncResult {
+    kComplete,        // Fence reached/drained; tracked GPU work is complete.
+    kNotInitialized,  // No queue/fence/event exists, so no GPU work can be in flight.
+    kDeviceLost,      // Device removal/reset confirmed; old-device resources may be abandoned.
+    kSyncFailed,      // Synchronization failed without confirmed device removal; completion unknown.
+};
+
 // Abstract renderer backend interface decoupling the C ABI façade from D3D12
 // so future backends (D3D11On12, Vulkan, or headless test backend) can swap in
 // without altering Win32 hosting, plugin logic, or Sailfin FFI bindings.
@@ -17,8 +27,8 @@ public:
     virtual ~IRenderBackend() = default;
 
     virtual bool initialize(uint32_t adapter_flags, LogRing* log, std::string& err_out) = 0;
-    virtual void shutdown() = 0;
-    virtual bool drain_gpu() = 0;
+    virtual GpuSyncResult shutdown() = 0;
+    virtual GpuSyncResult drain_gpu() = 0;
 
     virtual uint32_t capabilities() const = 0;
     virtual bool is_device_lost() const = 0;

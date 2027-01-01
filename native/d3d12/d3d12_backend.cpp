@@ -242,6 +242,10 @@ bool rect_eq(const D3D12_RECT& a, const D3D12_RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
+bool is_device_removal_hr(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+}
+
 D3D12_RECT intersect_rect(const D3D12_RECT& a, const D3D12_RECT& b) {
     D3D12_RECT r{
         std::max(a.left, b.left),
@@ -312,6 +316,7 @@ void D3D12DeviceContext::free_texture_slot(uint32_t slot) {
 bool D3D12DeviceContext::initialize(uint32_t adapter_flags, LogRing* log, std::string& err_out) {
     log_ = log;
     device_lost_ = false;
+    gpu_sync_unresolved_ = false;
     is_warp_ = false;
     adapter_name_.clear();
 
@@ -658,8 +663,18 @@ bool D3D12DeviceContext::create_gpu_texture_for_entry(TextureEntry& entry, std::
 
     ID3D12CommandList* lists[] = { cmd.Get() };
     cmd_queue_->ExecuteCommandLists(1, lists);
-    if (!drain_gpu()) {
-        err_out = "create_gpu_texture_for_entry: GPU drain failed after texture upload";
+    const GpuSyncResult drain = drain_gpu();
+    if (drain != GpuSyncResult::kComplete) {
+        err_out = (drain == GpuSyncResult::kDeviceLost)
+            ? "create_gpu_texture_for_entry: device lost after texture upload"
+            : "create_gpu_texture_for_entry: GPU synchronization failed after texture upload";
+        if (drain != GpuSyncResult::kDeviceLost) {
+            // GPU completion is unproven; leave submitted resources unreleased.
+            entry.gpu_tex.Detach();
+            entry.upload_buf.Detach();
+            alloc.Detach();
+            cmd.Detach();
+        }
         return false;
     }
     entry.upload_buf.Reset();
@@ -686,8 +701,11 @@ bool D3D12DeviceContext::upload_texture_rgba8(uint32_t tex_id, uint32_t width, u
         return false;
     }
 
-    if (!drain_gpu()) {
-        err_out = "upload_texture_rgba8: GPU drain failed";
+    const GpuSyncResult drain = drain_gpu();
+    if (drain != GpuSyncResult::kComplete) {
+        err_out = (drain == GpuSyncResult::kDeviceLost)
+            ? "upload_texture_rgba8: device lost"
+            : "upload_texture_rgba8: GPU synchronization failed";
         return false;
     }
     auto it = textures_.find(tex_id);
@@ -722,8 +740,11 @@ bool D3D12DeviceContext::destroy_texture(uint32_t tex_id, std::string& err_out) 
         err_out = "destroy_texture: texture id not found";
         return false;
     }
-    if (!drain_gpu()) {
-        err_out = "destroy_texture: GPU drain failed";
+    const GpuSyncResult drain = drain_gpu();
+    if (drain != GpuSyncResult::kComplete) {
+        err_out = (drain == GpuSyncResult::kDeviceLost)
+            ? "destroy_texture: device lost"
+            : "destroy_texture: GPU synchronization failed";
         return false;
     }
     const uint32_t slot = it->second.slot;
@@ -746,8 +767,11 @@ bool D3D12DeviceContext::record_atlas_upload_if_dirty(ID3D12GraphicsCommandList*
     if (!atlas_.is_dirty() || !atlas_tex_ || !atlas_upload_) return true;
 
     if (atlas_state_ != D3D12_RESOURCE_STATE_COMMON) {
-        if (!drain_gpu()) {
-            err_out = "record_atlas_upload_if_dirty: GPU drain failed before staging update";
+        const GpuSyncResult drain = drain_gpu();
+        if (drain != GpuSyncResult::kComplete) {
+            err_out = (drain == GpuSyncResult::kDeviceLost)
+                ? "record_atlas_upload_if_dirty: device lost before staging update"
+                : "record_atlas_upload_if_dirty: GPU synchronization failed before staging update";
             return false;
         }
     }
@@ -867,8 +891,11 @@ bool D3D12DeviceContext::ensure_instance_capacity(SwapChainTarget* target, uint3
     }
     if (needed <= target->instance_capacity) return true;
 
-    if (!drain_gpu()) {
-        err_out = "ensure_instance_capacity: GPU drain failed before resizing upload buffers";
+    const GpuSyncResult drain = drain_gpu();
+    if (drain != GpuSyncResult::kComplete) {
+        err_out = (drain == GpuSyncResult::kDeviceLost)
+            ? "ensure_instance_capacity: device lost before resizing upload buffers"
+            : "ensure_instance_capacity: GPU synchronization failed before resizing upload buffers";
         return false;
     }
     uint32_t cap = std::max(target->instance_capacity, kInitialInstancesPerFrame);
@@ -928,74 +955,171 @@ int32_t D3D12DeviceContext::end_present_batch(std::string& err_out) {
     return WDE_OK;
 }
 
-bool D3D12DeviceContext::wait_for_fence(uint64_t value, std::string& err_out) {
-    if (value == 0u) return true;
+bool D3D12DeviceContext::device_removal_confirmed(HRESULT hr) const {
+    if (is_device_removal_hr(hr)) return true;
+    if (device_ && device_->GetDeviceRemovedReason() != S_OK) return true;
+    return false;
+}
+
+GpuSyncResult D3D12DeviceContext::wait_for_fence(uint64_t value, std::string& err_out) {
+    if (device_ && device_->GetDeviceRemovedReason() != S_OK) {
+        device_lost_ = true;
+        gpu_sync_unresolved_ = false;
+        const HRESULT reason = device_->GetDeviceRemovedReason();
+        err_out = hr_msg("wait_for_fence (device lost)", reason);
+        log_msg(kLogError, err_out);
+        return GpuSyncResult::kDeviceLost;
+    }
+    if (value == 0u) return GpuSyncResult::kComplete;
     if (!fence_ || fence_event_ == nullptr) {
+        gpu_sync_unresolved_ = true;
         err_out = "wait_for_fence: fence or event handle is unavailable";
-        return false;
+        log_msg(kLogError, err_out);
+        return GpuSyncResult::kSyncFailed;
     }
     const UINT64 completed = fence_->GetCompletedValue();
     if (completed == UINT64_MAX) {
         device_lost_ = true;
-        const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+        gpu_sync_unresolved_ = false;
+        const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+            ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
         err_out = hr_msg("ID3D12Fence::GetCompletedValue (device lost)", reason);
         log_msg(kLogError, err_out);
-        return false;
+        return GpuSyncResult::kDeviceLost;
     }
-    if (completed >= value) return true;
+#ifdef WDE_BACKEND_TESTING
+    if (completed >= value &&
+        test_sync_fault_ != TestSyncFault::kSetEventOnCompletion &&
+        test_sync_fault_ != TestSyncFault::kWait) {
+        return GpuSyncResult::kComplete;
+    }
+#else
+    if (completed >= value) return GpuSyncResult::kComplete;
+#endif
 
-    HRESULT hr = fence_->SetEventOnCompletion(value, fence_event_);
-    if (FAILED(hr)) {
-        if (device_ && device_->GetDeviceRemovedReason() != S_OK) {
-            device_lost_ = true;
-            err_out = hr_msg("SetEventOnCompletion (device lost)", device_->GetDeviceRemovedReason());
-        } else {
-            err_out = hr_msg("ID3D12Fence::SetEventOnCompletion", hr);
-        }
-        log_msg(kLogError, err_out);
-        return false;
+    HRESULT hr = S_OK;
+#ifdef WDE_BACKEND_TESTING
+    if (test_sync_fault_ == TestSyncFault::kSetEventOnCompletion) {
+        hr = E_FAIL;
+    } else
+#endif
+    {
+        hr = fence_->SetEventOnCompletion(value, fence_event_);
     }
-    const DWORD wait_rc = WaitForSingleObject(fence_event_, INFINITE);
+    if (FAILED(hr)) {
+        if (device_removal_confirmed(hr)) {
+            device_lost_ = true;
+            gpu_sync_unresolved_ = false;
+            const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+                ? device_->GetDeviceRemovedReason() : hr;
+            err_out = hr_msg("SetEventOnCompletion (device lost)", reason);
+            log_msg(kLogError, err_out);
+            return GpuSyncResult::kDeviceLost;
+        }
+        gpu_sync_unresolved_ = true;
+        err_out = hr_msg("ID3D12Fence::SetEventOnCompletion", hr);
+        log_msg(kLogError, err_out);
+        return GpuSyncResult::kSyncFailed;
+    }
+
+    DWORD wait_rc = WAIT_FAILED;
+#ifdef WDE_BACKEND_TESTING
+    if (test_sync_fault_ == TestSyncFault::kWait) {
+        wait_rc = WAIT_FAILED;
+    } else
+#endif
+    {
+        wait_rc = WaitForSingleObject(fence_event_, INFINITE);
+    }
     if (wait_rc != WAIT_OBJECT_0) {
+        const UINT64 after_fail = fence_->GetCompletedValue();
+        if ((device_ && device_->GetDeviceRemovedReason() != S_OK) || after_fail == UINT64_MAX) {
+            device_lost_ = true;
+            gpu_sync_unresolved_ = false;
+            const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+                ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+            err_out = hr_msg("WaitForSingleObject(fence_event_) (device lost)", reason);
+            log_msg(kLogError, err_out);
+            return GpuSyncResult::kDeviceLost;
+        }
+        gpu_sync_unresolved_ = true;
         err_out = "WaitForSingleObject(fence_event_) failed (rc=" + std::to_string(wait_rc) + ")";
         log_msg(kLogError, err_out);
-        return false;
+        return GpuSyncResult::kSyncFailed;
     }
-    if (fence_->GetCompletedValue() == UINT64_MAX) {
+    const UINT64 after = fence_->GetCompletedValue();
+    if (after == UINT64_MAX) {
         device_lost_ = true;
-        const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+        gpu_sync_unresolved_ = false;
+        const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+            ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
         err_out = hr_msg("ID3D12Fence::GetCompletedValue after wait (device lost)", reason);
         log_msg(kLogError, err_out);
-        return false;
+        return GpuSyncResult::kDeviceLost;
     }
-    return true;
+    if (after < value) {
+        gpu_sync_unresolved_ = true;
+        err_out = "wait_for_fence: fence signaled before reaching target value";
+        log_msg(kLogError, err_out);
+        return GpuSyncResult::kSyncFailed;
+    }
+    return GpuSyncResult::kComplete;
 }
 
-bool D3D12DeviceContext::drain_gpu() {
-    if (!cmd_queue_ || !fence_ || fence_event_ == nullptr) return false;
+GpuSyncResult D3D12DeviceContext::drain_gpu() {
+    if (!cmd_queue_ || !fence_ || fence_event_ == nullptr) {
+        return device_lost_ ? GpuSyncResult::kDeviceLost : GpuSyncResult::kNotInitialized;
+    }
     if (device_ && device_->GetDeviceRemovedReason() != S_OK) {
         device_lost_ = true;
-        return false;
+        gpu_sync_unresolved_ = false;
+        const HRESULT reason = device_->GetDeviceRemovedReason();
+        log_msg(kLogError, hr_msg("drain_gpu: device removed", reason));
+        return GpuSyncResult::kDeviceLost;
     }
     if (fence_->GetCompletedValue() == UINT64_MAX) {
         device_lost_ = true;
-        return false;
+        gpu_sync_unresolved_ = false;
+        const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+            ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+        log_msg(kLogError, hr_msg("drain_gpu: fence reported device removal", reason));
+        return GpuSyncResult::kDeviceLost;
     }
     const uint64_t v = next_fence_value_++;
-    const HRESULT hr = cmd_queue_->Signal(fence_.Get(), v);
+    HRESULT hr = S_OK;
+#ifdef WDE_BACKEND_TESTING
+    if (test_sync_fault_ == TestSyncFault::kSignal) {
+        hr = E_FAIL;
+    } else
+#endif
+    {
+        hr = cmd_queue_->Signal(fence_.Get(), v);
+    }
     if (FAILED(hr)) {
-        // Poison the context so callers cannot modify/reuse in-flight resources unsafely.
-        device_lost_ = true;
-        log_msg(kLogError, hr_msg("drain_gpu: CommandQueue::Signal failed", hr));
-        return false;
+        if (device_removal_confirmed(hr)) {
+            device_lost_ = true;
+            gpu_sync_unresolved_ = false;
+            const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+                ? device_->GetDeviceRemovedReason() : hr;
+            log_msg(kLogError, hr_msg("drain_gpu: CommandQueue::Signal failed (device lost)", reason));
+            return GpuSyncResult::kDeviceLost;
+        }
+        gpu_sync_unresolved_ = true;
+        log_msg(kLogError, hr_msg("drain_gpu: CommandQueue::Signal failed (synchronization failed; device not confirmed lost)", hr));
+        return GpuSyncResult::kSyncFailed;
     }
     std::string wait_err;
-    if (!wait_for_fence(v, wait_err)) {
-        device_lost_ = true;
-        log_msg(kLogError, "drain_gpu: " + wait_err);
-        return false;
+    const GpuSyncResult wait_result = wait_for_fence(v, wait_err);
+    if (wait_result == GpuSyncResult::kComplete) {
+        gpu_sync_unresolved_ = false;
+        return GpuSyncResult::kComplete;
     }
-    return true;
+    if (wait_result == GpuSyncResult::kDeviceLost) {
+        return GpuSyncResult::kDeviceLost;
+    }
+    gpu_sync_unresolved_ = true;
+    log_msg(kLogError, "drain_gpu: " + wait_err + " (synchronization failed; device not confirmed lost)");
+    return GpuSyncResult::kSyncFailed;
 }
 
 bool D3D12DeviceContext::create_target_rtvs(SwapChainTarget* target, std::string& err_out) {
@@ -1127,8 +1251,13 @@ bool D3D12DeviceContext::resize_target(SwapChainTarget* target, uint32_t phys_w,
         return true;
     }
 
-    if (!drain_gpu()) {
-        err_out = "resize_target: GPU drain failed before ResizeBuffers";
+    const GpuSyncResult drain = drain_gpu();
+    if (drain != GpuSyncResult::kComplete) {
+        err_out = (drain == GpuSyncResult::kDeviceLost)
+            ? "resize_target: device lost before ResizeBuffers"
+            : (drain == GpuSyncResult::kNotInitialized)
+                ? "resize_target: backend not initialized before ResizeBuffers"
+                : "resize_target: GPU synchronization failed before ResizeBuffers";
         return false;
     }
 
@@ -1150,9 +1279,12 @@ bool D3D12DeviceContext::resize_target(SwapChainTarget* target, uint32_t phys_w,
     release_target_rtvs(target);
     HRESULT hr = target->swap_chain->ResizeBuffers(kFrameCount, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
     if (FAILED(hr)) {
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        if (device_removal_confirmed(hr)) {
             device_lost_ = true;
-            log_msg(kLogError, hr_msg("ResizeBuffers device removed reason", device_ ? device_->GetDeviceRemovedReason() : hr));
+            gpu_sync_unresolved_ = false;
+            const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+                ? device_->GetDeviceRemovedReason() : hr;
+            log_msg(kLogError, hr_msg("ResizeBuffers device removed reason", reason));
         } else {
             // ResizeBuffers failed without device loss: old buffers remain valid,
             // so restore the RTVs and previous size instead of leaving the target broken.
@@ -1187,8 +1319,62 @@ bool D3D12DeviceContext::set_target_opacity(SwapChainTarget* target, float alpha
     return true;
 }
 
+void D3D12DeviceContext::abandon_target_gpu_resources(SwapChainTarget* target) {
+    log_msg(kLogError, "destroy_target_resources: GPU synchronization unresolved; abandoning swap-chain resources without release");
+    // Intentionally detach COM pointers instead of releasing resources that in-flight GPU work may still reference.
+    for (uint32_t i = 0; i < kFrameCount; ++i) {
+        target->cb_upload[i].Detach();
+        target->inst_upload[i].Detach();
+        target->allocators[i].Detach();
+        target->back_buffers[i].Detach();
+        target->cb_mapped[i] = nullptr;
+        target->inst_mapped[i] = nullptr;
+        target->fence_values[i] = 0;
+    }
+    target->instance_capacity = 0;
+    target->upload_bytes = 0;
+    target->rtv_descriptor_size = 0;
+    target->cmd_list.Detach();
+    target->rtv_heap.Detach();
+    target->dcomp_visual.Detach();
+    target->dcomp_target.Detach();
+    target->swap_chain.Detach();
+    target->pending_instances.clear();
+    target->pending_batches.clear();
+    target->last_scene.clear();
+}
+
+void D3D12DeviceContext::abandon_context_gpu_resources() {
+    log_msg(kLogError, "D3D12DeviceContext: GPU synchronization unresolved; abandoning GPU resources without release");
+    for (auto& kv : textures_) {
+        kv.second.gpu_tex.Detach();
+        kv.second.upload_buf.Detach();
+    }
+    atlas_upload_.Detach();
+    atlas_tex_.Detach();
+    srv_heap_.Detach();
+    pso_.Detach();
+    root_sig_.Detach();
+    dcomp_device_.Detach();
+    // Leave the fence event handle open rather than racing any pending registration.
+    fence_event_ = nullptr;
+    fence_.Detach();
+    cmd_queue_.Detach();
+    info_queue_.Detach();
+    device_.Detach();
+    dxgi_factory_.Detach();
+    next_fence_value_ = 1;
+    composition_batch_depth_ = 0;
+    composition_dirty_ = false;
+    composition_pending_presents_ = 0;
+}
+
 void D3D12DeviceContext::destroy_target_resources(SwapChainTarget* target) {
     if (target == nullptr) return;
+    if (gpu_sync_unresolved_) {
+        abandon_target_gpu_resources(target);
+        return;
+    }
     if (target->dcomp_target) {
         target->dcomp_target->SetRoot(nullptr);
     }
@@ -1512,6 +1698,17 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
 int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t sync_interval, std::string& err_out) {
     if (device_lost_) { err_out = "GPU device is lost"; return WDE_ERR_DEVICE_LOST; }
     if (target == nullptr) { err_out = "null target"; return WDE_ERR_INVALID_ARG; }
+    if (gpu_sync_unresolved_) {
+        const GpuSyncResult drain = drain_gpu();
+        if (drain != GpuSyncResult::kComplete) {
+            if (drain == GpuSyncResult::kDeviceLost) {
+                err_out = "GPU device is lost";
+                return WDE_ERR_DEVICE_LOST;
+            }
+            err_out = "present_target: previous GPU synchronization failure is unresolved";
+            return WDE_ERR_D3D12;
+        }
+    }
     if (!target->dirty) return WDE_OK;
     if (!target->swap_chain || !target->cmd_list || !target->rtv_heap) {
         err_out = "present_target: swap chain target is not initialized";
@@ -1527,8 +1724,9 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
         err_out = "present_target: back buffer resources unavailable";
         return WDE_ERR_D3D12;
     }
-    if (!wait_for_fence(target->fence_values[frame_idx], err_out)) {
-        return device_lost_ ? WDE_ERR_DEVICE_LOST : WDE_ERR_D3D12;
+    const GpuSyncResult wait_result = wait_for_fence(target->fence_values[frame_idx], err_out);
+    if (wait_result != GpuSyncResult::kComplete) {
+        return (wait_result == GpuSyncResult::kDeviceLost) ? WDE_ERR_DEVICE_LOST : WDE_ERR_D3D12;
     }
 
     HRESULT hr = target->allocators[frame_idx]->Reset();
@@ -1600,14 +1798,19 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     const uint64_t sig = next_fence_value_++;
     const HRESULT sig_hr = cmd_queue_->Signal(fence_.Get(), sig);
     if (FAILED(sig_hr)) {
-        // Poison the context even on non-device-removal failures so the allocator
-        // and staging buffers cannot be reused while GPU work may still be running.
-        device_lost_ = true;
-        const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
-            ? device_->GetDeviceRemovedReason() : sig_hr;
-        err_out = hr_msg("CommandQueue::Signal (context poisoned)", reason);
+        if (device_removal_confirmed(sig_hr)) {
+            device_lost_ = true;
+            gpu_sync_unresolved_ = false;
+            const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+                ? device_->GetDeviceRemovedReason() : sig_hr;
+            err_out = hr_msg("CommandQueue::Signal (device lost)", reason);
+            log_msg(kLogError, err_out);
+            return WDE_ERR_DEVICE_LOST;
+        }
+        gpu_sync_unresolved_ = true;
+        err_out = hr_msg("CommandQueue::Signal (synchronization failed; device not confirmed lost)", sig_hr);
         log_msg(kLogError, err_out);
-        return WDE_ERR_DEVICE_LOST;
+        return WDE_ERR_D3D12;
     }
     target->fence_values[frame_idx] = sig;
 
@@ -1618,9 +1821,11 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     }
 
     hr = target->swap_chain->Present(sync_interval, 0);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+    if (device_removal_confirmed(hr)) {
         device_lost_ = true;
-        const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : hr;
+        gpu_sync_unresolved_ = false;
+        const HRESULT reason = (device_ && device_->GetDeviceRemovedReason() != S_OK)
+            ? device_->GetDeviceRemovedReason() : hr;
         err_out = hr_msg("SwapChain::Present (device lost)", reason);
         log_msg(kLogError, err_out);
         return WDE_ERR_DEVICE_LOST;
@@ -1644,20 +1849,31 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
 
 bool D3D12DeviceContext::recover_all_targets(uint32_t adapter_flags, const std::vector<SwapChainTarget*>& targets, std::string& err_out) {
     log_msg(kLogWarn, "Starting D3D12 device recovery for " + std::to_string(targets.size()) + " targets");
-    // Ensure any in-flight GPU work finishes before tearing down resources (safe when device is still alive).
-    if (!drain_gpu()) {
-        log_msg(kLogWarn, device_lost_
-            ? "recover_all_targets: GPU drain failed (device lost); continuing with teardown"
-            : "recover_all_targets: GPU drain failed (backend not initialized); rebuilding from scratch");
+    const GpuSyncResult drain = drain_gpu();
+    if (drain == GpuSyncResult::kSyncFailed) {
+        err_out = "recover_all_targets: GPU synchronization failed without confirmed device removal; aborting before resource teardown";
+        log_msg(kLogError, err_out);
+        return false;
+    }
+    if (drain == GpuSyncResult::kDeviceLost) {
+        log_msg(kLogWarn, "recover_all_targets: device removal confirmed; abandoning old-device resources and rebuilding");
+    } else if (drain == GpuSyncResult::kNotInitialized) {
+        log_msg(kLogWarn, "recover_all_targets: backend not initialized; rebuilding from scratch without GPU drain");
     }
     for (auto* t : targets) destroy_target_resources(t);
     for (auto& kv : textures_) {
         kv.second.gpu_tex.Reset();
         kv.second.upload_buf.Reset();
     }
-    shutdown();
+    const GpuSyncResult shutdown_result = shutdown();
+    if (shutdown_result == GpuSyncResult::kSyncFailed) {
+        err_out = "recover_all_targets: GPU synchronization failed during shutdown; aborting recovery";
+        log_msg(kLogError, err_out);
+        return false;
+    }
     if (!initialize(adapter_flags, log_, err_out)) {
         device_lost_ = true;
+        gpu_sync_unresolved_ = false;
         return false;
     }
     std::vector<SwapChainTarget*> rebuilt;
@@ -1666,7 +1882,9 @@ bool D3D12DeviceContext::recover_all_targets(uint32_t adapter_flags, const std::
         if (!create_target(t, t->hwnd, t->phys_w, t->phys_h, t->dpi_scale, err_out)) {
             // Roll back partially recreated targets so recovery remains safely retryable.
             for (auto* r : rebuilt) destroy_target_resources(r);
+            // Recovery is incomplete; presenters must keep reporting lost until a retry succeeds.
             device_lost_ = true;
+            gpu_sync_unresolved_ = false;
             return false;
         }
         // The recreated atlas is empty; drop stale glyph quads so a present before
@@ -1701,11 +1919,18 @@ int32_t D3D12DeviceContext::get_debug_error_count() const {
     return errs;
 }
 
-void D3D12DeviceContext::shutdown() {
+GpuSyncResult D3D12DeviceContext::shutdown() {
     composition_batch_depth_ = 0;
     composition_dirty_ = false;
     composition_pending_presents_ = 0;
-    drain_gpu();
+    const GpuSyncResult drain = drain_gpu();
+    if (drain == GpuSyncResult::kSyncFailed) {
+        abandon_context_gpu_resources();
+        return GpuSyncResult::kSyncFailed;
+    }
+    if (drain == GpuSyncResult::kDeviceLost) {
+        log_msg(kLogWarn, "shutdown: device removal confirmed; releasing old-device resources");
+    }
     for (auto& kv : textures_) {
         kv.second.gpu_tex.Reset();
         kv.second.upload_buf.Reset();
@@ -1725,6 +1950,8 @@ void D3D12DeviceContext::shutdown() {
     info_queue_.Reset();
     device_.Reset();
     dxgi_factory_.Reset();
+    gpu_sync_unresolved_ = false;
+    return drain;
 }
 
 }  // namespace wde

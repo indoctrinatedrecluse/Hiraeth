@@ -14,7 +14,9 @@
 
 Hiraeth is a native Windows x64 desktop widget engine in the spirit of Rainmeter, built deliberately on **Sailfin** and **Direct3D 12** (with Microsoft's **D3DX12** helpers and **DirectComposition**).
 
-The core philosophy is **explicit separation of authority**: Sailfin owns application orchestration, event-driven scheduling, policy, and first-party widgets, while a C++20 native backend behind a narrow, scalar-only **C ABI v8** façade owns COM interfaces, Win32 HWNDs, DirectComposition visual trees with batched commits, right-sized per-target upload buffers, GPU fences, resource lifetimes, DirectWrite glyph rasterization, the shared `widget.toml` v1 validator, and sandboxed declarative plugin execution. Third-party widgets run through the capability-enforced `widget.toml` v1 contract and an optional sandboxed `.hscript` behavior script rather than executing arbitrary native code, and the engine dogfoods its own D3D12 pipeline to render its interactive Widget Manager Panel with searchable sectionized widget-authoring Docs.
+The core philosophy is **explicit separation of authority**: Sailfin owns application orchestration, event-driven scheduling, policy, and first-party widgets, while a C++20 native backend behind a narrow, scalar-only **C ABI v8** façade owns COM interfaces, Win32 HWNDs, DirectComposition visual trees with batched commits, right-sized per-target upload buffers, GPU fences, resource lifetimes, DirectWrite glyph rasterization, the shared `widget.toml` v1 validator, and in-process capability-restricted declarative plugin execution. Third-party widgets run through the capability-enforced `widget.toml` v1 contract and an optional `.hscript` behavior script executed by the in-process capability-restricted scripting runtime rather than executing arbitrary native code, and the engine dogfoods its own D3D12 pipeline to render its interactive Widget Manager Panel with searchable sectionized widget-authoring Docs.
+
+**Security boundary note:** The `.hscript` behavior runtime is an **in-process capability-restricted scripting runtime**, not an OS-enforced isolation boundary. Its protections are capability checks, execution budgets, recursion limits, resource limits, and constrained host APIs. Plugin authors must not mistake interpreter restrictions for process isolation.
 
 ## Scope
 
@@ -25,7 +27,7 @@ The core philosophy is **explicit separation of authority**: Sailfin owns applic
 - Per-Monitor V2 DPI scaling, mixed-DPI resize handling, display-disconnect clamping, native `HTCAPTION` dragging, interactive resizing with persisted dimensions and dynamic frame border sizing, magnetic snapping to work-area edges and sibling widgets, per-widget custom right-click context menus, custom frame styles (`glass`, `glow`, `pill`, `minimal`, `none`), optional DWM Acrylic/Mica backdrops, cross-process hit-mask click-through, and global recovery hotkeys (`Ctrl+Alt+Shift+M` / `Ctrl+Alt+Shift+R`).
 - Unified `'WDE2'` (backward-compatible with `'WDE1'`) flat command stream supporting SDF rounded rects, gradients, capsule lines, circular ring gauges, grayscale DirectWrite text atlas, user RGBA8 textures, scissor clip stacks, opacity stacks, and 2D transforms.
 - Unified dynamic widget registry combining built-in Sailfin widgets (`clock`, `sysmon`, `status`, `sparkline`, `pomodoro`, `dock`) and unlimited declarative `plugins/*/widget.toml` skins (`compact-stats`, `focus-glow`, `minimal-clock`, `power-pill`, `script-demo`) under a shared atomically persisted `[widget.<id>]` state store (including per-widget `user_flags`), with one-shot eased lerp animations that settle back to zero idle GPU presents.
-- Shared `widget.toml` v1 contract validator (runtime, standalone CLI, packaging/install scripts, and tests) with fixed file conventions (`widget.toml`, `.hscript`, `.hwidget`), optional sandboxed `.hscript` behavior scripting (`on_load` / `on_tick` / `on_click`, element overrides, capability-gated data, bounded execution), runtime capability enforcement (`clock`, `system.metrics`, `battery`, `filesystem.read`, `network`, `media`, `process`) with Manager Panel toggles for safe capabilities, hot reload via file timestamps, `.hwidget` packaging/installation with mandatory SHA-256 verification, single-instance guard, Start-with-Windows toggle, system tray icon, and a self-hosted D3D12 Widget Manager Panel with All/Plugins/Built-in/Issues/Docs filters and dynamic searchable documentation.
+- Shared `widget.toml` v1 contract validator (runtime, standalone CLI, packaging/install scripts, and tests) with fixed file conventions (`widget.toml`, `.hscript`, `.hwidget`), optional `.hscript` behavior scripting through the in-process capability-restricted scripting runtime (`on_load` / `on_tick` / `on_click`, element overrides, capability checks, execution budgets, recursion limits, resource limits, and constrained host APIs), runtime capability enforcement (`clock`, `system.metrics`, `battery`, `filesystem.read`, `network`, `media`, `process`) with Manager Panel toggles for safe capabilities, hot reload via file timestamps, `.hwidget` packaging/installation with mandatory SHA-256 verification, single-instance guard, Start-with-Windows toggle, system tray icon, and a self-hosted D3D12 Widget Manager Panel with All/Plugins/Built-in/Issues/Docs filters and dynamic searchable documentation.
 - Pull-based structured logging (`LogRing`), explicit D3D12 device-loss detection/recovery (retaining CPU copies of user textures), host render diagnostics (`wde_host_get_render_stats` for presents, DComp commits, coalesced presents, targets, and upload bytes), event-driven host wait (`wde_host_wait_for_work` sleeping on Win32 messages, the scheduler tick (honoring plugin refresh intervals down to 100 ms and per-second widget updates), active animation frames, or Win32 input, with `wde_host_get_wait_stats` wake diagnostics), and automated CTest + `--self-test` verification with D3D12 Debug Layer validation.
 
 **Out of scope**
@@ -48,7 +50,7 @@ The core philosophy is **explicit separation of authority**: Sailfin owns applic
 | Windowing & composition | Win32 + DWM + DirectComposition | `WS_POPUP` + `WS_EX_NOREDIRECTIONBITMAP`, `CreateSwapChainForComposition`, Per-Monitor V2 DPI, tray icon, hit-zones |
 | Text rendering | DirectWrite (`IDWriteGlyphRunAnalysis`) | Subpixel coverage averaged into a shelf-packed `1024x1024` `R8_UNORM` grayscale atlas with partial-row uploads |
 | Telemetry & OS services | Win32 / IP Helper / Registry (`GetSystemTimes`, `GlobalMemoryStatusEx`, `GetSystemPowerStatus`, `GetIfTable2`) | Local clock, CPU/RAM, battery, network KB/s, Windows Light/Dark theme, shell open, autostart toggle, single-instance mutex, and atomic state saves |
-| Plugin runtime | Shared `widget.toml` v1 validator + sandboxed `.hscript` runtime | Declarative layout parser, safe template tokens, hard quotas, capability audit, timestamp hot reload, bounded event-driven element overrides, zones, and loader Docs indexing |
+| Plugin runtime | Shared `widget.toml` v1 validator + in-process capability-restricted `.hscript` scripting runtime | Declarative layout parser, safe template tokens, hard quotas, capability audit, timestamp hot reload, bounded event-driven element overrides, zones, and loader Docs indexing |
 | Build & verification | CMake, Ninja, CTest, LLVM/LLD `23.1.7`, PowerShell | Builds `wde_native.dll`, `hiraeth.exe`, `wde_hardening_tests.exe`, `wde_validate_manifest.exe`, and `.hwidget` packages; runs contract/scripting/docs tests and the D3D12 self-test |
 
 ## Architecture Diagram
@@ -60,7 +62,7 @@ Sailfin never touches COM pointers, vtables, C++ exceptions, or by-value C struc
 ```mermaid
 flowchart TB
     subgraph Sailfin["Sailfin Application Layer (Policy & Orchestration)"]
-        App["main.sfn (Lifecycle, Present Batching & Scheduler)"]
+        App["main.sfn (Entry & Loop)<br/>host_lifecycle • builtin_widgets • scheduler • event_routing • device_recovery"]
         Builtins["First-Party Widgets (Clock, SysMon, Status, Sparkline, Pomodoro, Dock)"]
         ABIWrap["native_abi.sfn (Unmangled C Wrappers)"]
         App --> Builtins
@@ -76,7 +78,7 @@ flowchart TB
         Log["LogRing (Pull-Based Diagnostics)"]
         WinMgr["Win32 Window Manager & Tray Icon<br/>(DPI V2 • Hit-Zones • Click-Through • Z-Order)"]
         Registry["Unified Widget Registry & StateStore ([widget.id])"]
-        Plugins["Shared Manifest Validator + Plugin Runtime<br/>(widget.toml v1 • .hscript Sandbox • Caps)"]
+        Plugins["Shared Manifest Validator + Plugin Runtime<br/>(widget.toml v1 • In-Process Capability-Restricted Scripting Runtime • Caps)"]
         Docs["Sectionized Widget Docs & Search Index"]
         Providers["OS Providers (Clock • CPU/RAM • Battery • Net • Theme • Autostart)"]
         ManagerUI["Dogfooded Widget Manager Panel<br/>(All/Plugins/Built-in/Issues/Docs)"]
@@ -165,9 +167,9 @@ sequenceDiagram
     end
 ```
 
-### 3. Unified Widget Registry & Capability Sandbox Philosophy
+### 3. Unified Widget Registry & In-Process Capability-Restricted Scripting Runtime
 
-Built-in Sailfin widgets and third-party `.hwidget` / `widget.toml` skins converge on the same lifecycle, persistence store, renderer pipeline, and interactive Manager Panel. Declarative manifests cannot invoke arbitrary code; every data token passes through a runtime capability gate before reaching the `'WDE2'` scene builder.
+Built-in Sailfin widgets and third-party `.hwidget` / `widget.toml` skins converge on the same lifecycle, persistence store, renderer pipeline, and interactive Manager Panel. Declarative manifests cannot invoke arbitrary code; every data token passes through a runtime capability gate before reaching the `'WDE2'` scene builder. The `.hscript` behavior runtime is an **in-process capability-restricted scripting runtime**, not an OS-enforced isolation boundary: it relies on capability checks, execution budgets, recursion limits, resource limits, and constrained host APIs, and plugin authors must not mistake those interpreter restrictions for process isolation.
 
 ```mermaid
 flowchart LR
@@ -181,7 +183,7 @@ flowchart LR
     subgraph Gate["Runtime Policy & Capability Gate"]
         Parser["Shared Validator (widget.toml v1 + .hscript)<br/>(64 elements • 16 zones • 64KiB script)"]
         Caps["Capability Enforcement<br/>Auto-grant: clock, system.metrics, battery<br/>Deny by default: network, process, fs, media"]
-        Behavior["Sandboxed .hscript Runtime<br/>(on_load / on_tick / on_click • 20k step budget)"]
+        Behavior["In-Process Capability-Restricted .hscript Runtime<br/>(on_load / on_tick / on_click • 20k step budget)"]
         Audit["Denied Attempt Counter & LogRing"]
         Folder --> Parser --> Caps
         Parser --> Behavior
