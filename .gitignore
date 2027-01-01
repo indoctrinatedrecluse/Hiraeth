@@ -17,3 +17,6 @@ out/
 .vscode/
 *.user
 Thumbs.db
+
+# Local design documents
+*.docx
