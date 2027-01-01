@@ -27,7 +27,8 @@ import {
     RuntimeBuffers,
     buf_to_string,
     assert_ok,
-    drain_logs
+    drain_logs,
+    runtime_buffers_cleanup_self_test
 } from "./host_lifecycle";
 import {
     BuiltinWidgets,
@@ -168,6 +169,15 @@ fn run_self_test(
         if !assert_ok("atomic state_save", state_save(session.host, session.state_path as *u8, session.state_path.length as i32), session.host) {
             exit_code = 19;
         }
+    }
+
+    // Transactional runtime-buffer cleanup: normal teardown plus one injected
+    // allocation failure at every one of the 37 allocation positions.
+    if !runtime_buffers_cleanup_self_test() {
+        print.err("  [FAIL] Runtime buffer cleanup leaked allocations on normal or partial-failure path");
+        exit_code = 24;
+    } else {
+        print.info("  [OK] Runtime buffer cleanup released every allocation (normal + 37 fault positions)");
     }
 
     if host_get_debug_error_count(session.host) != 0 {
