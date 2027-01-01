@@ -114,6 +114,7 @@ $root = Join-Path ([System.IO.Path]::GetTempPath()) ("hiraeth-tooling-test-" + [
 $src = Join-Path $root "src"
 $out = Join-Path $root "packages"
 $pluginsDir = Join-Path $root "plugins"
+$junctionPaths = @()
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 
 try {
@@ -241,9 +242,45 @@ try {
     $r = Invoke-AuditScript $installScript @("-Uninstall", "-PackagePath", "..\outside", "-PluginsDir", $pluginsDir)
     Check ($r.Code -ne 0 -and (Test-Path -LiteralPath $keepFile)) "install_plugin uninstall rejects path arguments"
 
+    $outsidePluginDir = Join-Path $outsideDir "junctionroot"
+    New-Item -ItemType Directory -Path $outsidePluginDir -Force | Out-Null
+    $outsideVictim = Join-Path $outsidePluginDir "victim.txt"
+    Set-Content -LiteralPath $outsideVictim -Value "victim" -Encoding Ascii
+    $junctionPlugins = Join-Path $root "plugins-junction"
+    New-Item -ItemType Junction -Path $junctionPlugins -Target $outsideDir | Out-Null
+    $junctionPaths += $junctionPlugins
+    $r = Invoke-AuditScript $installScript @("-Uninstall", "-PackagePath", "junctionroot", "-PluginsDir", $junctionPlugins)
+    Check ($r.Code -ne 0 -and (Test-Path -LiteralPath $keepFile) -and (Test-Path -LiteralPath $outsideVictim)) "install_plugin uninstall rejects reparse-point plugins directory"
+
+    $targetJunction = Join-Path $pluginsDir "linkplugin"
+    New-Item -ItemType Junction -Path $targetJunction -Target $outsideDir | Out-Null
+    $junctionPaths += $targetJunction
+    $r = Invoke-AuditScript $installScript @("-Uninstall", "-PackagePath", "linkplugin", "-PluginsDir", $pluginsDir)
+    Check ($r.Code -ne 0 -and (Test-Path -LiteralPath $keepFile) -and (Test-Path -LiteralPath $targetJunction)) "install_plugin uninstall rejects reparse-point plugin directory"
+
+    $nestedPluginDir = Join-Path $pluginsDir "nestedplugin"
+    New-Item -ItemType Directory -Path $nestedPluginDir -Force | Out-Null
+    $nestedFile = Join-Path $nestedPluginDir "nested.txt"
+    Set-Content -LiteralPath $nestedFile -Value "nested" -Encoding Ascii
+    $nestedJunction = Join-Path $nestedPluginDir "link"
+    New-Item -ItemType Junction -Path $nestedJunction -Target $outsideDir | Out-Null
+    $junctionPaths += $nestedJunction
+    $r = Invoke-AuditScript $installScript @("-Uninstall", "-PackagePath", "nestedplugin", "-PluginsDir", $pluginsDir)
+    Check ($r.Code -ne 0 -and (Test-Path -LiteralPath $keepFile) -and (Test-Path -LiteralPath $nestedFile) -and (Test-Path -LiteralPath $nestedJunction)) "install_plugin uninstall rejects nested reparse point"
+
     $r = Invoke-AuditScript $installScript @("-Uninstall", "-PackagePath", "audittool", "-PluginsDir", $pluginsDir)
     Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $pluginsDir "audittool"))) "install_plugin uninstall removes plugin by id"
 } finally {
+    foreach ($junctionPath in $junctionPaths) {
+        try {
+            if ([System.IO.Directory]::Exists($junctionPath)) {
+                $attrs = [System.IO.File]::GetAttributes($junctionPath)
+                if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    [System.IO.Directory]::Delete($junctionPath, $false)
+                }
+            }
+        } catch {}
+    }
     if (Test-Path -LiteralPath $root) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }

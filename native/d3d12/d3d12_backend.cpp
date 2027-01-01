@@ -1004,6 +1004,9 @@ bool D3D12DeviceContext::create_target_rtvs(SwapChainTarget* target, std::string
         HRESULT hr = target->swap_chain->GetBuffer(i, IID_PPV_ARGS(&target->back_buffers[i]));
         if (FAILED(hr)) {
             err_out = hr_msg("IDXGISwapChain::GetBuffer", hr);
+            // Roll back any buffers already acquired so a failed reconstruction
+            // never leaves a mixed set of old/new RTV resources behind.
+            release_target_rtvs(target);
             return false;
         }
         device_->CreateRenderTargetView(target->back_buffers[i].Get(), nullptr, handle);
@@ -1642,7 +1645,11 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
 bool D3D12DeviceContext::recover_all_targets(uint32_t adapter_flags, const std::vector<SwapChainTarget*>& targets, std::string& err_out) {
     log_msg(kLogWarn, "Starting D3D12 device recovery for " + std::to_string(targets.size()) + " targets");
     // Ensure any in-flight GPU work finishes before tearing down resources (safe when device is still alive).
-    drain_gpu();
+    if (!drain_gpu()) {
+        log_msg(kLogWarn, device_lost_
+            ? "recover_all_targets: GPU drain failed (device lost); continuing with teardown"
+            : "recover_all_targets: GPU drain failed (backend not initialized); rebuilding from scratch");
+    }
     for (auto* t : targets) destroy_target_resources(t);
     for (auto& kv : textures_) {
         kv.second.gpu_tex.Reset();

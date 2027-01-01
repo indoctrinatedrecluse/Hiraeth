@@ -736,9 +736,12 @@ int32_t PluginManager::check_hot_reload() {
             }
             continue;
         }
-        uint64_t sft = 0;
+        uint64_t sft = kMissingSentinel;
         if (!p.script_file.empty()) {
-            get_file_write_time(p.dir_path + "\\" + p.script_file, sft);
+            uint64_t actual_sft = 0;
+            if (get_file_write_time(p.dir_path + "\\" + p.script_file, actual_sft)) {
+                sft = actual_sft;
+            }
         }
         const bool manifest_changed = (p.last_write_time == kMissingSentinel) || (ft != p.last_write_time);
         const bool script_changed = (!p.script_file.empty() && sft != p.last_script_write_time);
@@ -762,6 +765,7 @@ int32_t PluginManager::check_hot_reload() {
                             "' to '" + updated.id + "'");
                 record_issue(p.dir_path, p.manifest_path, id_diag);
                 p.last_write_time = ft;
+                p.last_script_write_time = sft;
                 continue;
             }
             clear_issue_for_manifest(p.manifest_path);
@@ -773,7 +777,9 @@ int32_t PluginManager::check_hot_reload() {
         } else {
             record_issue(p.dir_path, p.manifest_path, diag);
             p.last_write_time = ft;
-            if (!script_changed) p.last_script_write_time = sft;
+            // Acknowledge both timestamps (including the missing-script sentinel) so an
+            // unchanged failure is not revalidated and re-recorded on every poll.
+            p.last_script_write_time = sft;
         }
     }
     return reloaded;

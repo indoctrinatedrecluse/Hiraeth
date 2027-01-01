@@ -64,13 +64,30 @@ if ($Uninstall) {
         throw "Uninstall expects a plugin id, not a path: $PackagePath"
     }
     Assert-SafePluginId $PackagePath
-    $target = Join-Path $PluginsDir $PackagePath
-    if (Test-Path -LiteralPath $target) {
-        Remove-Item -LiteralPath $target -Recurse -Force
-        Write-Host "Uninstalled plugin: $PackagePath"
-    } else {
-        Write-Warning "Plugin not found: $target"
+    if (Test-Path -LiteralPath $PluginsDir) {
+        $pluginsItem = Get-Item -LiteralPath $PluginsDir -Force
+        if (-not $pluginsItem.PSIsContainer) {
+            throw "Plugins directory is not a directory: $PluginsDir"
+        }
+        if ($pluginsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to uninstall from reparse point/symlink plugins directory: $PluginsDir"
+        }
     }
+    $target = Join-Path $PluginsDir $PackagePath
+    $targetItem = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+    if (-not $targetItem) {
+        Write-Warning "Plugin not found: $target"
+        exit 0
+    }
+    if ($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to uninstall reparse point/symlink plugin directory: $target"
+    }
+    if (-not $targetItem.PSIsContainer) {
+        throw "Refusing to uninstall non-directory plugin path: $target"
+    }
+    Assert-NoReparsePoints $target
+    Remove-Item -LiteralPath $target -Recurse -Force
+    Write-Host "Uninstalled plugin: $PackagePath"
     exit 0
 }
 

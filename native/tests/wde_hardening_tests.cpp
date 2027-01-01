@@ -1930,6 +1930,24 @@ fn on_click(zone, x, y) {
               wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK,
               "good script hot reload clears plugin runtime error");
 
+        const auto original_script_mtime = std::filesystem::last_write_time(script_path);
+        std::filesystem::remove(script_path);
+        check(wde_plugin_check_hot_reload(plug_host) == 0 && wde_plugins_issue_count(plug_host) == 1 &&
+              plugin_issue_summary(plug_host, 0).find("not found") != std::string::npos,
+              "missing script hot reload records issue");
+        check(wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK &&
+              plugin_info(plug_host, 0).find("script=1") != std::string::npos &&
+              plugin_info(plug_host, 0).find("error=") == std::string::npos,
+              "missing script hot reload keeps previous behavior active");
+        check(wde_plugin_check_hot_reload(plug_host) == 0 && wde_plugins_issue_count(plug_host) == 1,
+              "unchanged missing script hot reload does not re-report diagnostics");
+        write_file(script_path, "let ready = set_text(\"label\", \"ready\")\nfn on_load() {}\n");
+        std::filesystem::last_write_time(script_path, original_script_mtime);
+        check(wde_plugin_check_hot_reload(plug_host) == 1 && wde_plugins_issue_count(plug_host) == 0 &&
+              plugin_info(plug_host, 0).find("error=") == std::string::npos &&
+              wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK,
+              "restored script with original mtime hot reload clears missing-script issue");
+
         check(wde_state_load(plug_host, utf8_ptr(plug_state_path.string()), utf8_len(plug_state_path.string())) == WDE_OK,
               "plugin state file initialized");
         check(wde_state_set_widget(plug_host, utf8_ptr("auditalpha"), 10, 123, 134, 0,
@@ -2174,6 +2192,149 @@ fn on_click(zone, x, y) {
               s_nan.as_number() == 0.0 && s_inf.as_number() == 0.0 &&
               s_junk.as_number() == 0.0 && s_num.as_number() == 42.0,
               "behavior numeric coercion rejects non-finite and trailing junk");
+    }
+
+    // 8h. Renderer destruction + registry + hot reload lifecycle integration
+    {
+        const std::filesystem::path life_root = std::filesystem::temp_directory_path() / "hiraeth_lifecycle_test";
+        std::filesystem::remove_all(life_root);
+        const std::filesystem::path life_plugin_dir = life_root / "lifeplug";
+        const std::filesystem::path life_manifest = life_plugin_dir / "widget.toml";
+        const std::filesystem::path life_script = life_plugin_dir / "behavior.hscript";
+        const std::filesystem::path life_state = life_root / "life_state.cfg";
+        const std::string life_manifest_v1 =
+            "[widget]\n"
+            "id = \"lifeplug\"\n"
+            "name = \"Lifecycle Plugin\"\n"
+            "version = \"1.0.0\"\n"
+            "schema_version = 1\n"
+            "[window]\n"
+            "x = 50\n"
+            "y = 60\n"
+            "width = 180\n"
+            "height = 90\n"
+            "[render]\n"
+            "refresh_ms = 1000\n"
+            "[capabilities]\n"
+            "required = [\"clock\"]\n"
+            "optional = []\n"
+            "[script]\n"
+            "file = \"behavior.hscript\"\n"
+            "[[element]]\n"
+            "id = \"label\"\n"
+            "type = \"text\"\n"
+            "x = 4\n"
+            "y = 4\n"
+            "w = 120\n"
+            "h = 20\n"
+            "text = \"stub\"\n";
+        const std::string life_manifest_v2 =
+            "[widget]\n"
+            "id = \"lifeplug\"\n"
+            "name = \"Lifecycle Plugin V2\"\n"
+            "version = \"1.1.0\"\n"
+            "schema_version = 1\n"
+            "[window]\n"
+            "x = 66\n"
+            "y = 76\n"
+            "width = 200\n"
+            "height = 100\n"
+            "[render]\n"
+            "refresh_ms = 1000\n"
+            "[capabilities]\n"
+            "required = [\"clock\"]\n"
+            "optional = []\n"
+            "[script]\n"
+            "file = \"behavior.hscript\"\n"
+            "[[element]]\n"
+            "id = \"label\"\n"
+            "type = \"text\"\n"
+            "x = 4\n"
+            "y = 4\n"
+            "w = 140\n"
+            "h = 20\n"
+            "text = \"stub\"\n";
+        write_file(life_manifest, life_manifest_v1);
+        write_file(life_script, "fn on_load() { set_text(\"label\", \"life\") }\n");
+
+        WidgetHost* life_host = nullptr;
+        check(wde_host_create(WDE_ADAPTER_LOW_POWER, &life_host) == WDE_OK && life_host != nullptr,
+              "lifecycle host created");
+        check(wde_state_load(life_host, utf8_ptr(life_state.string()), utf8_len(life_state.string())) == WDE_OK,
+              "lifecycle state file initialized");
+        const std::string life_pid = "lifeplug";
+        const uint32_t life_flags = WDE_WIN_DRAGGABLE | WDE_WIN_HIDDEN;
+        check(wde_state_set_widget(life_host, utf8_ptr(life_pid), utf8_len(life_pid), 70, 90, 1,
+                                   static_cast<int32_t>(life_flags), 1.0, wde::kCapClock, nullptr, 0) == WDE_OK,
+              "lifecycle hidden enabled plugin state prepared");
+        const std::string life_dir_s = life_root.string();
+        check(wde_registry_sync_plugins(life_host, utf8_ptr(life_dir_s), utf8_len(life_dir_s)) == 1 &&
+              wde_registry_count(life_host) == 1 && wde_plugins_issue_count(life_host) == 0,
+              "lifecycle registry sync creates hidden enabled plugin");
+        HWND life_plugin_hwnd = FindWindowW(L"HiraethWidgetWindowClass", L"Lifecycle Plugin");
+        check(life_plugin_hwnd != nullptr && IsWindowVisible(life_plugin_hwnd) == FALSE,
+              "lifecycle plugin window exists hidden");
+
+        WidgetWindow* life_builtin_win = nullptr;
+        WidgetRenderer* life_builtin_ren = nullptr;
+        const char* life_btitle = "Lifecycle Builtin";
+        check(wde_window_create(life_host, 30, 30, 140, 80, WDE_WIN_TRANSPARENT | WDE_WIN_HIDDEN,
+                                reinterpret_cast<const uint8_t*>(life_btitle),
+                                static_cast<uint32_t>(std::strlen(life_btitle)), &life_builtin_win) == WDE_OK &&
+              life_builtin_win != nullptr,
+              "lifecycle builtin window created hidden");
+        check(wde_renderer_attach(life_host, life_builtin_win, &life_builtin_ren) == WDE_OK &&
+              life_builtin_ren != nullptr,
+              "lifecycle builtin renderer attached");
+        const std::string life_bid = "lifebuiltin";
+        const std::string life_bname = "Lifecycle Builtin";
+        check(wde_registry_register_builtin(life_host, utf8_ptr(life_bid), utf8_len(life_bid),
+                                            utf8_ptr(life_bname), utf8_len(life_bname),
+                                            life_builtin_win, life_builtin_ren, 30, 30) == WDE_OK &&
+              wde_registry_count(life_host) == 2,
+              "lifecycle builtin registered alongside plugin");
+        const uint64_t life_builtin_id = wde_window_get_id(life_builtin_win);
+        check(wde_manager_create(life_host) == WDE_OK && wde_manager_set_visible(life_host, 1) == WDE_OK &&
+              wde_manager_render(life_host) == WDE_OK,
+              "lifecycle manager renders registry entries");
+
+        wde_renderer_destroy(life_builtin_ren);
+        check(wde_registry_handle_window_event(life_host, WDE_EVENT_RESIZE, life_builtin_id, 160, 100, 100) == 0 &&
+              wde_registry_handle_window_event(life_host, WDE_EVENT_DPI_CHANGED, life_builtin_id, 100, 160, 100) == 0,
+              "registry safely handles resize/dpi for destroyed builtin renderer");
+        check(wde_registry_tick_and_render(life_host) == 1,
+              "registry tick renders plugin while builtin renderer is null");
+        check(wde_manager_render(life_host) == WDE_OK,
+              "manager renders with destroyed builtin renderer");
+
+        write_file(life_manifest, life_manifest_v2);
+        bump_mtime(life_manifest, 2);
+        check(wde_plugin_check_hot_reload(life_host) == 1 && wde_plugins_issue_count(life_host) == 0 &&
+              wde_manager_is_visible(life_host) == 1,
+              "lifecycle hot reload updates plugin with builtin renderer null");
+        HWND life_old_title = FindWindowW(L"HiraethWidgetWindowClass", L"Lifecycle Plugin");
+        HWND life_new_title = FindWindowW(L"HiraethWidgetWindowClass", L"Lifecycle Plugin V2");
+        check(life_old_title == nullptr && life_new_title != nullptr && life_new_title == life_plugin_hwnd,
+              "lifecycle hot reload renames plugin window");
+
+        wde_window_destroy(life_builtin_win);
+        write_file(life_script, "fn on_load() { set_text(\"label\", \"life2\") }\n");
+        bump_mtime(life_script, 3);
+        check(wde_plugin_check_hot_reload(life_host) == 1 && wde_plugins_issue_count(life_host) == 0,
+              "lifecycle hot reload succeeds with dead builtin window and renderer");
+        check(wde_manager_render(life_host) == WDE_OK,
+              "manager renders after builtin window and renderer destruction");
+        check(wde_registry_reset_positions(life_host) == WDE_OK,
+              "registry reset positions skips dead builtin entry");
+        check(wde_registry_handle_window_event(life_host, WDE_EVENT_DISPLAY_CHG, 0, 0, 0, 0) == 1,
+              "display change event skips dead builtin entry");
+        check(wde_registry_handle_window_event(life_host, WDE_EVENT_RELOAD_PLUGINS, 0, 0, 0, 0) == 1 &&
+              wde_registry_count(life_host) == 2 &&
+              wde_registry_tick_and_render(life_host) == 1,
+              "plugin reload sync preserves dead builtin entry and renders plugin");
+
+        wde_host_destroy(life_host);
+        std::filesystem::remove_all(life_root);
     }
 
     // 9. Exe dir provider

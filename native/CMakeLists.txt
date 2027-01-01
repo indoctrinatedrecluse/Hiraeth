@@ -94,6 +94,32 @@ if(MSVC)
 endif()
 add_test(NAME wde_hardening_tests COMMAND wde_hardening_tests)
 
+add_executable(wde_backend_internal_tests
+    tests/backend_internal_tests.cpp
+    d3d12/d3d12_backend.cpp
+    text/glyph_atlas.cpp
+)
+target_include_directories(wde_backend_internal_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/abi
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/d3dx12
+)
+target_compile_definitions(wde_backend_internal_tests PRIVATE UNICODE _UNICODE)
+if(MSVC)
+    target_compile_options(wde_backend_internal_tests PRIVATE /W4 /permissive- /EHsc)
+endif()
+target_link_libraries(wde_backend_internal_tests PRIVATE
+    d3d12
+    dxgi
+    dcomp
+    dwrite
+    d3dcompiler
+    dxguid
+    user32
+    gdi32
+)
+add_test(NAME wde_backend_internal_tests COMMAND wde_backend_internal_tests)
+
 add_executable(wde_validate_manifest
     validator/wde_validate_manifest.cpp
     plugins/manifest_contract.cpp
