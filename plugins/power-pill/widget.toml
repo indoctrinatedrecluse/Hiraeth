@@ -20,7 +20,7 @@ backdrop = "acrylic"
 refresh_ms = 1000
 
 [capabilities]
-required = ["battery", "system.metrics"]
+required = ["battery", "clock", "system.metrics"]
 optional = []
 
 [[element]]
