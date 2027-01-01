@@ -1,5 +1,5 @@
 // sailfin/app/src/anim.sfn
-// Lightweight one-shot eased animation helpers (exponential lerp + cubic ease-out).
+// Lightweight one-shot eased animation helpers (epsilon-settled exponential lerp).
 // Values snap strictly to target once within epsilon so idle widgets drop back to 0 GPU presents.
 
 fn anim_abs(v: f64) -> f64 {
@@ -17,12 +17,4 @@ fn anim_lerp_step(cur: f64, target: f64, factor: f64, epsilon: f64) -> f64 {
         return target;
     }
     return cur + diff * factor;
-}
-
-fn anim_ease_out_cubic(t_in: f64) -> f64 {
-    let mut t: f64 = t_in;
-    if t < 0.0 { t = 0.0; }
-    if t > 1.0 { t = 1.0; }
-    let inv: f64 = 1.0 - t;
-    return 1.0 - (inv * inv * inv);
 }

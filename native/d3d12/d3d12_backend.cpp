@@ -16,6 +16,10 @@ namespace {
 constexpr uint8_t kMagicV1[4] = { 'W', 'D', 'E', '1' };
 constexpr uint8_t kMagicV2[4] = { 'W', 'D', 'E', '2' };
 constexpr uint32_t kSceneHeaderBytes = 12;
+constexpr uint32_t kMaxSceneBytes = 8u * 1024u * 1024u;
+constexpr uint32_t kMaxSceneTextBytes = 65536u;
+constexpr uint32_t kMaxClipStackDepth = 64u;
+constexpr uint32_t kMaxOpacityStackDepth = 64u;
 constexpr float kTwoPi = 6.283185307179586f;
 constexpr float kDegToRad = 0.017453292519943295f;
 
@@ -223,6 +227,11 @@ float read_f32_le(const uint8_t* p) {
     float val = 0.0f;
     std::memcpy(&val, &bits, sizeof(float));
     return val;
+}
+
+float read_scene_f32_le(const uint8_t* p) {
+    const float v = read_f32_le(p);
+    return std::isfinite(v) ? v : 0.0f;
 }
 
 uint32_t align_up(uint32_t v, uint32_t a) {
@@ -707,10 +716,16 @@ bool D3D12DeviceContext::upload_texture_rgba8(uint32_t tex_id, uint32_t width, u
     return true;
 }
 
-bool D3D12DeviceContext::destroy_texture(uint32_t tex_id) {
+bool D3D12DeviceContext::destroy_texture(uint32_t tex_id, std::string& err_out) {
     auto it = textures_.find(tex_id);
-    if (it == textures_.end()) return false;
-    drain_gpu();
+    if (it == textures_.end()) {
+        err_out = "destroy_texture: texture id not found";
+        return false;
+    }
+    if (!drain_gpu()) {
+        err_out = "destroy_texture: GPU drain failed";
+        return false;
+    }
     const uint32_t slot = it->second.slot;
     if (device_ && srv_heap_) {
         D3D12_SHADER_RESOURCE_VIEW_DESC null_view{};
@@ -880,13 +895,14 @@ bool D3D12DeviceContext::commit_composition_locked(bool force, const char* op, s
 
     const uint32_t pending = composition_pending_presents_;
     const HRESULT hr = dcomp_device_->Commit();
-    composition_dirty_ = false;
-    composition_pending_presents_ = 0;
     if (FAILED(hr)) {
+        // Preserve dirty/pending state so the commit can be retried.
         err_out = hr_msg(op != nullptr ? op : "dcomp_device_->Commit()", hr);
         log_msg(kLogWarn, err_out);
         return false;
     }
+    composition_dirty_ = false;
+    composition_pending_presents_ = 0;
     composition_commit_count_++;
     if (pending > 1u) {
         composition_coalesced_count_ += pending - 1u;
@@ -1086,14 +1102,39 @@ bool D3D12DeviceContext::resize_target(SwapChainTarget* target, uint32_t phys_w,
     const uint32_t nh = std::max(1u, phys_h);
     const float ndpi = (dpi_scale > 0.0f) ? dpi_scale : 1.0f;
 
-    // No-op fast path: avoids redundant ResizeBuffers churn on identical WM_SIZE events.
-    if (nw == target->phys_w && nh == target->phys_h && std::fabs(ndpi - target->dpi_scale) < 0.001f) {
+    if (target == nullptr) { err_out = "resize_target: null target"; return false; }
+    if (!target->swap_chain || !target->rtv_heap || !target->cmd_list) {
+        err_out = "resize_target: swap chain target is not initialized";
+        return false;
+    }
+    auto resources_ready = [&]() {
+        for (uint32_t i = 0; i < kFrameCount; ++i) {
+            if (!target->back_buffers[i] || !target->allocators[i] ||
+                !target->cb_upload[i] || !target->inst_upload[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // No-op fast path: avoids redundant ResizeBuffers churn on identical WM_SIZE events,
+    // but only when RTV/back-buffer resources are actually present.
+    if (nw == target->phys_w && nh == target->phys_h &&
+        std::fabs(ndpi - target->dpi_scale) < 0.001f && resources_ready()) {
         return true;
     }
 
     if (!drain_gpu()) {
         err_out = "resize_target: GPU drain failed before ResizeBuffers";
         return false;
+    }
+
+    if (nw == target->phys_w && nh == target->phys_h &&
+        std::fabs(ndpi - target->dpi_scale) < 0.001f) {
+        target->last_scene.clear();
+        if (!create_target_rtvs(target, err_out)) return false;
+        target->dirty = true;
+        return true;
     }
 
     release_target_rtvs(target);
@@ -1105,8 +1146,10 @@ bool D3D12DeviceContext::resize_target(SwapChainTarget* target, uint32_t phys_w,
         } else {
             // ResizeBuffers failed without device loss: old buffers remain valid,
             // so restore the RTVs and previous size instead of leaving the target broken.
-            std::string ignored;
-            create_target_rtvs(target, ignored);
+            std::string restore_err;
+            if (!create_target_rtvs(target, restore_err)) {
+                log_msg(kLogWarn, "resize_target: restore RTVs after failed ResizeBuffers: " + restore_err);
+            }
         }
         err_out = hr_msg("ResizeBuffers", hr);
         return false;
@@ -1123,7 +1166,13 @@ bool D3D12DeviceContext::resize_target(SwapChainTarget* target, uint32_t phys_w,
 
 bool D3D12DeviceContext::set_target_opacity(SwapChainTarget* target, float alpha, std::string& err_out) {
     if (target == nullptr) { err_out = "null target"; return false; }
-    target->opacity = std::clamp(alpha, 0.0f, 1.0f);
+    if (!std::isfinite(alpha)) { err_out = "set_target_opacity: non-finite alpha"; return false; }
+    const float clamped = std::clamp(alpha, 0.0f, 1.0f);
+    if (clamped != target->opacity) {
+        target->opacity = clamped;
+        // Opacity multiplies baked instance alpha; force a rebake of an unchanged scene.
+        target->last_scene.clear();
+    }
     target->dirty = true;
     return true;
 }
@@ -1183,8 +1232,12 @@ void D3D12DeviceContext::append_instance(SwapChainTarget* target, const GpuInsta
 }
 
 bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* bytes, uint32_t byte_len, std::string& err_out) {
-    if (bytes == nullptr || byte_len < kSceneHeaderBytes) {
-        err_out = "Scene buffer null or shorter than 12-byte header";
+    if (target == nullptr || bytes == nullptr || byte_len < kSceneHeaderBytes) {
+        err_out = "Scene target or buffer null or shorter than 12-byte header";
+        return false;
+    }
+    if (byte_len > kMaxSceneBytes) {
+        err_out = "Scene buffer exceeds maximum size";
         return false;
     }
     const bool is_v1 = (std::memcmp(bytes, kMagicV1, 4) == 0);
@@ -1194,8 +1247,8 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
         return false;
     }
     const uint32_t version = read_u32_le(bytes + 4);
-    if (version != 1u && version != 2u) {
-        err_out = "Unsupported scene version (expected 1 or 2)";
+    if ((is_v1 && version != 1u) || (is_v2 && version != 2u)) {
+        err_out = "Scene magic/version mismatch (expected WDE1/1 or WDE2/2)";
         return false;
     }
     const uint32_t cmd_count = read_u32_le(bytes + 8);
@@ -1224,6 +1277,9 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
 
     uint32_t off = kSceneHeaderBytes;
     std::vector<GlyphQuad> glyph_quads;
+    auto need = [&](uint64_t n) -> bool {
+        return off <= byte_len && n <= static_cast<uint64_t>(byte_len - off);
+    };
 
     auto cur_opacity = [&]() -> float { return opacity_stack.back(); };
     auto cur_clip = [&]() -> const D3D12_RECT& { return clip_stack.back(); };
@@ -1240,71 +1296,73 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
     };
 
     for (uint32_t i = 0; i < cmd_count; ++i) {
-        if (off + 4u > byte_len) { err_out = "Truncated scene command opcode"; return false; }
+        if (!need(4u)) { err_out = "Truncated scene command opcode"; return false; }
         const uint32_t cmd = read_u32_le(bytes + off);
         off += 4u;
 
         if (cmd == WDE_CMD_CLEAR) {
-            if (off + 16u > byte_len) { err_out = "Truncated CMD_CLEAR"; return false; }
-            target->clear_color[0] = read_f32_le(bytes + off + 0);
-            target->clear_color[1] = read_f32_le(bytes + off + 4);
-            target->clear_color[2] = read_f32_le(bytes + off + 8);
-            target->clear_color[3] = read_f32_le(bytes + off + 12) * cur_opacity();
+            if (!need(16u)) { err_out = "Truncated CMD_CLEAR"; return false; }
+            target->clear_color[0] = read_scene_f32_le(bytes + off + 0);
+            target->clear_color[1] = read_scene_f32_le(bytes + off + 4);
+            target->clear_color[2] = read_scene_f32_le(bytes + off + 8);
+            target->clear_color[3] = read_scene_f32_le(bytes + off + 12) * cur_opacity();
             off += 16u;
         } else if (cmd == WDE_CMD_ROUND_RECT) {
-            if (off + 56u > byte_len) { err_out = "Truncated CMD_ROUND_RECT"; return false; }
+            if (!need(56u)) { err_out = "Truncated CMD_ROUND_RECT"; return false; }
             GpuInstance inst{};
             inst.kind = 0u;
-            inst.p0[0] = (read_f32_le(bytes + off + 0) * sx + tx) * s;
-            inst.p0[1] = (read_f32_le(bytes + off + 4) * sy + ty) * s;
-            inst.p0[2] = read_f32_le(bytes + off + 8) * sx * s;
-            inst.p0[3] = read_f32_le(bytes + off + 12) * sy * s;
-            inst.p1[0] = read_f32_le(bytes + off + 16) * std::min(sx, sy) * s;
-            inst.color0[0] = read_f32_le(bytes + off + 20);
-            inst.color0[1] = read_f32_le(bytes + off + 24);
-            inst.color0[2] = read_f32_le(bytes + off + 28);
-            inst.color0[3] = read_f32_le(bytes + off + 32) * cur_opacity();
-            inst.p1[1] = read_f32_le(bytes + off + 36) * std::min(sx, sy) * s;
-            inst.color1[0] = read_f32_le(bytes + off + 40);
-            inst.color1[1] = read_f32_le(bytes + off + 44);
-            inst.color1[2] = read_f32_le(bytes + off + 48);
-            inst.color1[3] = read_f32_le(bytes + off + 52) * cur_opacity();
+            inst.p0[0] = (read_scene_f32_le(bytes + off + 0) * sx + tx) * s;
+            inst.p0[1] = (read_scene_f32_le(bytes + off + 4) * sy + ty) * s;
+            inst.p0[2] = read_scene_f32_le(bytes + off + 8) * sx * s;
+            inst.p0[3] = read_scene_f32_le(bytes + off + 12) * sy * s;
+            inst.p1[0] = read_scene_f32_le(bytes + off + 16) * std::min(sx, sy) * s;
+            inst.color0[0] = read_scene_f32_le(bytes + off + 20);
+            inst.color0[1] = read_scene_f32_le(bytes + off + 24);
+            inst.color0[2] = read_scene_f32_le(bytes + off + 28);
+            inst.color0[3] = read_scene_f32_le(bytes + off + 32) * cur_opacity();
+            inst.p1[1] = read_scene_f32_le(bytes + off + 36) * std::min(sx, sy) * s;
+            inst.color1[0] = read_scene_f32_le(bytes + off + 40);
+            inst.color1[1] = read_scene_f32_le(bytes + off + 44);
+            inst.color1[2] = read_scene_f32_le(bytes + off + 48);
+            inst.color1[3] = read_scene_f32_le(bytes + off + 52) * cur_opacity();
             off += 56u;
             set_xform(inst);
             append_instance(target, inst, 0u, cur_clip());
         } else if (cmd == WDE_CMD_GRADIENT_RECT) {
-            if (off + 52u > byte_len) { err_out = "Truncated CMD_GRADIENT_RECT"; return false; }
+            if (!need(52u)) { err_out = "Truncated CMD_GRADIENT_RECT"; return false; }
             GpuInstance inst{};
             inst.kind = 1u;
-            inst.p0[0] = (read_f32_le(bytes + off + 0) * sx + tx) * s;
-            inst.p0[1] = (read_f32_le(bytes + off + 4) * sy + ty) * s;
-            inst.p0[2] = read_f32_le(bytes + off + 8) * sx * s;
-            inst.p0[3] = read_f32_le(bytes + off + 12) * sy * s;
-            inst.p1[0] = read_f32_le(bytes + off + 16) * std::min(sx, sy) * s;
-            inst.color0[0] = read_f32_le(bytes + off + 20);
-            inst.color0[1] = read_f32_le(bytes + off + 24);
-            inst.color0[2] = read_f32_le(bytes + off + 28);
-            inst.color0[3] = read_f32_le(bytes + off + 32) * cur_opacity();
-            inst.color1[0] = read_f32_le(bytes + off + 36);
-            inst.color1[1] = read_f32_le(bytes + off + 40);
-            inst.color1[2] = read_f32_le(bytes + off + 44);
-            inst.color1[3] = read_f32_le(bytes + off + 48) * cur_opacity();
+            inst.p0[0] = (read_scene_f32_le(bytes + off + 0) * sx + tx) * s;
+            inst.p0[1] = (read_scene_f32_le(bytes + off + 4) * sy + ty) * s;
+            inst.p0[2] = read_scene_f32_le(bytes + off + 8) * sx * s;
+            inst.p0[3] = read_scene_f32_le(bytes + off + 12) * sy * s;
+            inst.p1[0] = read_scene_f32_le(bytes + off + 16) * std::min(sx, sy) * s;
+            inst.color0[0] = read_scene_f32_le(bytes + off + 20);
+            inst.color0[1] = read_scene_f32_le(bytes + off + 24);
+            inst.color0[2] = read_scene_f32_le(bytes + off + 28);
+            inst.color0[3] = read_scene_f32_le(bytes + off + 32) * cur_opacity();
+            inst.color1[0] = read_scene_f32_le(bytes + off + 36);
+            inst.color1[1] = read_scene_f32_le(bytes + off + 40);
+            inst.color1[2] = read_scene_f32_le(bytes + off + 44);
+            inst.color1[3] = read_scene_f32_le(bytes + off + 48) * cur_opacity();
             off += 52u;
             set_xform(inst);
             append_instance(target, inst, 0u, cur_clip());
         } else if (cmd == WDE_CMD_TEXT_UTF8) {
-            if (off + 32u > byte_len) { err_out = "Truncated CMD_TEXT_UTF8 header"; return false; }
-            const float rx = (read_f32_le(bytes + off + 0) * sx + tx) * s;
-            const float ry = (read_f32_le(bytes + off + 4) * sy + ty) * s;
-            const float fsize = read_f32_le(bytes + off + 8) * std::min(sx, sy) * s;
-            const float cr = read_f32_le(bytes + off + 12);
-            const float cg = read_f32_le(bytes + off + 16);
-            const float cb = read_f32_le(bytes + off + 20);
-            const float ca = read_f32_le(bytes + off + 24) * cur_opacity();
+            if (!need(32u)) { err_out = "Truncated CMD_TEXT_UTF8 header"; return false; }
+            const float rx = (read_scene_f32_le(bytes + off + 0) * sx + tx) * s;
+            const float ry = (read_scene_f32_le(bytes + off + 4) * sy + ty) * s;
+            const float fsize = read_scene_f32_le(bytes + off + 8) * std::min(sx, sy) * s;
+            const float cr = read_scene_f32_le(bytes + off + 12);
+            const float cg = read_scene_f32_le(bytes + off + 16);
+            const float cb = read_scene_f32_le(bytes + off + 20);
+            const float ca = read_scene_f32_le(bytes + off + 24) * cur_opacity();
             const uint32_t slen = read_u32_le(bytes + off + 28);
             off += 32u;
-            const uint32_t aligned = align_up(slen, 4u);
-            if (off + aligned > byte_len) { err_out = "Truncated CMD_TEXT_UTF8 payload"; return false; }
+            if (slen > kMaxSceneTextBytes) { err_out = "CMD_TEXT_UTF8 payload exceeds limit"; return false; }
+            const uint64_t aligned64 = (static_cast<uint64_t>(slen) + 3ull) & ~3ull;
+            if (!need(aligned64)) { err_out = "Truncated CMD_TEXT_UTF8 payload"; return false; }
+            const uint32_t aligned = static_cast<uint32_t>(aligned64);
 
             glyph_quads.clear();
             atlas_.layout_text(reinterpret_cast<const char*>(bytes + off), slen, rx, ry, fsize, glyph_quads);
@@ -1319,27 +1377,27 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
             }
             off += aligned;
         } else if (cmd == WDE_CMD_LINE) {
-            if (off + 36u > byte_len) { err_out = "Truncated CMD_LINE"; return false; }
+            if (!need(36u)) { err_out = "Truncated CMD_LINE"; return false; }
             GpuInstance inst{};
             inst.kind = 3u;
-            inst.p0[0] = (read_f32_le(bytes + off + 0) * sx + tx) * s;
-            inst.p0[1] = (read_f32_le(bytes + off + 4) * sy + ty) * s;
-            inst.p0[2] = (read_f32_le(bytes + off + 8) * sx + tx) * s;
-            inst.p0[3] = (read_f32_le(bytes + off + 12) * sy + ty) * s;
-            inst.p1[0] = read_f32_le(bytes + off + 16) * std::min(sx, sy) * s;
-            inst.color0[0] = read_f32_le(bytes + off + 20);
-            inst.color0[1] = read_f32_le(bytes + off + 24);
-            inst.color0[2] = read_f32_le(bytes + off + 28);
-            inst.color0[3] = read_f32_le(bytes + off + 32) * cur_opacity();
+            inst.p0[0] = (read_scene_f32_le(bytes + off + 0) * sx + tx) * s;
+            inst.p0[1] = (read_scene_f32_le(bytes + off + 4) * sy + ty) * s;
+            inst.p0[2] = (read_scene_f32_le(bytes + off + 8) * sx + tx) * s;
+            inst.p0[3] = (read_scene_f32_le(bytes + off + 12) * sy + ty) * s;
+            inst.p1[0] = read_scene_f32_le(bytes + off + 16) * std::min(sx, sy) * s;
+            inst.color0[0] = read_scene_f32_le(bytes + off + 20);
+            inst.color0[1] = read_scene_f32_le(bytes + off + 24);
+            inst.color0[2] = read_scene_f32_le(bytes + off + 28);
+            inst.color0[3] = read_scene_f32_le(bytes + off + 32) * cur_opacity();
             off += 36u;
             set_xform(inst);
             append_instance(target, inst, 0u, cur_clip());
         } else if (cmd == WDE_CMD_PUSH_CLIP) {
-            if (off + 16u > byte_len) { err_out = "Truncated CMD_PUSH_CLIP"; return false; }
-            const float cx = (read_f32_le(bytes + off + 0) * sx + tx) * s;
-            const float cy = (read_f32_le(bytes + off + 4) * sy + ty) * s;
-            const float cw = read_f32_le(bytes + off + 8) * sx * s;
-            const float ch = read_f32_le(bytes + off + 12) * sy * s;
+            if (!need(16u)) { err_out = "Truncated CMD_PUSH_CLIP"; return false; }
+            const float cx = (read_scene_f32_le(bytes + off + 0) * sx + tx) * s;
+            const float cy = (read_scene_f32_le(bytes + off + 4) * sy + ty) * s;
+            const float cw = read_scene_f32_le(bytes + off + 8) * sx * s;
+            const float ch = read_scene_f32_le(bytes + off + 12) * sy * s;
             off += 16u;
             D3D12_RECT nr{
                 static_cast<LONG>(std::floor(cx)),
@@ -1347,24 +1405,28 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
                 static_cast<LONG>(std::ceil(cx + cw)),
                 static_cast<LONG>(std::ceil(cy + ch))
             };
+            if (clip_stack.size() >= kMaxClipStackDepth) {
+                err_out = "CMD_PUSH_CLIP nesting limit exceeded";
+                return false;
+            }
             clip_stack.push_back(intersect_rect(clip_stack.back(), nr));
         } else if (cmd == WDE_CMD_POP_CLIP) {
             if (clip_stack.size() > 1) clip_stack.pop_back();
         } else if (cmd == WDE_CMD_IMAGE) {
-            if (off + 52u > byte_len) { err_out = "Truncated CMD_IMAGE"; return false; }
+            if (!need(52u)) { err_out = "Truncated CMD_IMAGE"; return false; }
             const uint32_t tex_id = read_u32_le(bytes + off + 0);
-            const float x = (read_f32_le(bytes + off + 4) * sx + tx) * s;
-            const float y = (read_f32_le(bytes + off + 8) * sy + ty) * s;
-            const float w = read_f32_le(bytes + off + 12) * sx * s;
-            const float h = read_f32_le(bytes + off + 16) * sy * s;
-            const float u0 = read_f32_le(bytes + off + 20);
-            const float v0 = read_f32_le(bytes + off + 24);
-            const float u1 = read_f32_le(bytes + off + 28);
-            const float v1 = read_f32_le(bytes + off + 32);
-            const float cr = read_f32_le(bytes + off + 36);
-            const float cg = read_f32_le(bytes + off + 40);
-            const float cb = read_f32_le(bytes + off + 44);
-            const float ca = read_f32_le(bytes + off + 48) * cur_opacity();
+            const float x = (read_scene_f32_le(bytes + off + 4) * sx + tx) * s;
+            const float y = (read_scene_f32_le(bytes + off + 8) * sy + ty) * s;
+            const float w = read_scene_f32_le(bytes + off + 12) * sx * s;
+            const float h = read_scene_f32_le(bytes + off + 16) * sy * s;
+            const float u0 = read_scene_f32_le(bytes + off + 20);
+            const float v0 = read_scene_f32_le(bytes + off + 24);
+            const float u1 = read_scene_f32_le(bytes + off + 28);
+            const float v1 = read_scene_f32_le(bytes + off + 32);
+            const float cr = read_scene_f32_le(bytes + off + 36);
+            const float cg = read_scene_f32_le(bytes + off + 40);
+            const float cb = read_scene_f32_le(bytes + off + 44);
+            const float ca = read_scene_f32_le(bytes + off + 48) * cur_opacity();
             off += 52u;
             auto it = textures_.find(tex_id);
             if (it != textures_.end()) {
@@ -1377,44 +1439,48 @@ bool D3D12DeviceContext::decode_scene(SwapChainTarget* target, const uint8_t* by
                 append_instance(target, inst, it->second.slot, cur_clip());
             }
         } else if (cmd == WDE_CMD_CIRCLE_RING) {
-            if (off + 40u > byte_len) { err_out = "Truncated CMD_CIRCLE_RING"; return false; }
+            if (!need(40u)) { err_out = "Truncated CMD_CIRCLE_RING"; return false; }
             GpuInstance inst{};
             inst.kind = 5u;
-            inst.p0[0] = (read_f32_le(bytes + off + 0) * sx + tx) * s;
-            inst.p0[1] = (read_f32_le(bytes + off + 4) * sy + ty) * s;
-            inst.p0[2] = read_f32_le(bytes + off + 8) * std::min(sx, sy) * s;
-            inst.p0[3] = read_f32_le(bytes + off + 12) * std::min(sx, sy) * s;
-            float start_rad = read_f32_le(bytes + off + 16) * kDegToRad;
+            inst.p0[0] = (read_scene_f32_le(bytes + off + 0) * sx + tx) * s;
+            inst.p0[1] = (read_scene_f32_le(bytes + off + 4) * sy + ty) * s;
+            inst.p0[2] = read_scene_f32_le(bytes + off + 8) * std::min(sx, sy) * s;
+            inst.p0[3] = read_scene_f32_le(bytes + off + 12) * std::min(sx, sy) * s;
+            float start_rad = read_scene_f32_le(bytes + off + 16) * kDegToRad;
             if (!std::isfinite(start_rad)) start_rad = 0.0f;
             start_rad = std::fmod(start_rad, kTwoPi);
             if (start_rad < 0.0f) start_rad += kTwoPi;
             inst.p1[0] = start_rad;
-            float sweep_rad = read_f32_le(bytes + off + 20) * kDegToRad;
+            float sweep_rad = read_scene_f32_le(bytes + off + 20) * kDegToRad;
             if (!std::isfinite(sweep_rad)) sweep_rad = 0.0f;
             inst.p1[1] = std::clamp(sweep_rad, 0.0f, kTwoPi);
-            inst.color0[0] = read_f32_le(bytes + off + 24);
-            inst.color0[1] = read_f32_le(bytes + off + 28);
-            inst.color0[2] = read_f32_le(bytes + off + 32);
-            inst.color0[3] = read_f32_le(bytes + off + 36) * cur_opacity();
+            inst.color0[0] = read_scene_f32_le(bytes + off + 24);
+            inst.color0[1] = read_scene_f32_le(bytes + off + 28);
+            inst.color0[2] = read_scene_f32_le(bytes + off + 32);
+            inst.color0[3] = read_scene_f32_le(bytes + off + 36) * cur_opacity();
             off += 40u;
             if (inst.p1[1] > 0.001f) {
                 set_xform(inst);
                 append_instance(target, inst, 0u, cur_clip());
             }
         } else if (cmd == WDE_CMD_PUSH_OPACITY) {
-            if (off + 4u > byte_len) { err_out = "Truncated CMD_PUSH_OPACITY"; return false; }
-            const float a = std::clamp(read_f32_le(bytes + off + 0), 0.0f, 1.0f);
+            if (!need(4u)) { err_out = "Truncated CMD_PUSH_OPACITY"; return false; }
+            const float a = std::clamp(read_scene_f32_le(bytes + off + 0), 0.0f, 1.0f);
             off += 4u;
+            if (opacity_stack.size() >= kMaxOpacityStackDepth) {
+                err_out = "CMD_PUSH_OPACITY nesting limit exceeded";
+                return false;
+            }
             opacity_stack.push_back(opacity_stack.back() * a);
         } else if (cmd == WDE_CMD_POP_OPACITY) {
             if (opacity_stack.size() > 1) opacity_stack.pop_back();
         } else if (cmd == WDE_CMD_SET_TRANSFORM) {
-            if (off + 20u > byte_len) { err_out = "Truncated CMD_SET_TRANSFORM"; return false; }
-            tx = read_f32_le(bytes + off + 0);
-            ty = read_f32_le(bytes + off + 4);
-            sx = std::max(0.01f, read_f32_le(bytes + off + 8));
-            sy = std::max(0.01f, read_f32_le(bytes + off + 12));
-            xf_ang = read_f32_le(bytes + off + 16);
+            if (!need(20u)) { err_out = "Truncated CMD_SET_TRANSFORM"; return false; }
+            tx = read_scene_f32_le(bytes + off + 0);
+            ty = read_scene_f32_le(bytes + off + 4);
+            sx = std::clamp(read_scene_f32_le(bytes + off + 8), 0.01f, 1024.0f);
+            sy = std::clamp(read_scene_f32_le(bytes + off + 12), 0.01f, 1024.0f);
+            xf_ang = read_scene_f32_le(bytes + off + 16);
             if (!std::isfinite(xf_ang)) xf_ang = 0.0f;
             off += 20u;
         } else {
@@ -1482,6 +1548,7 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     if (inst_count > 0u && !target->pending_batches.empty()) {
         if (inst_count > target->instance_capacity) {
             err_out = "present_target: instance count exceeds upload buffer capacity";
+            target->cmd_list->Close();
             return WDE_ERR_D3D12;
         }
         FrameConstants fc{ static_cast<float>(target->phys_w), static_cast<float>(target->phys_h), 0.0f, 0.0f };
@@ -1554,7 +1621,10 @@ int32_t D3D12DeviceContext::present_target(SwapChainTarget* target, uint32_t syn
     composition_pending_presents_++;
     if (composition_batch_depth_ == 0u) {
         std::string commit_err;
-        commit_composition_locked(false, "dcomp_device_->Commit() after Present", commit_err);
+        if (!commit_composition_locked(false, "dcomp_device_->Commit() after Present", commit_err)) {
+            err_out = commit_err;
+            return WDE_ERR_D3D12;
+        }
     }
 
     target->dirty = false;

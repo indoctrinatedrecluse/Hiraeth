@@ -1100,6 +1100,11 @@ struct ExecState {
         }
         if (name == "now") {
             if (!check_args(name, args, 0, 0)) return false;
+            if (!cap_granted(kCapClock)) {
+                note_denied();
+                out = BehaviorValue::make_number(0);
+                return true;
+            }
             out = BehaviorValue::make_number(static_cast<double>(ctx.now_ms));
             return true;
         }
@@ -1234,7 +1239,7 @@ BehaviorValue BehaviorValue::make_number(double v) {
     return out;
 }
 BehaviorValue BehaviorValue::make_string(std::string v) {
-    if (v.size() > script_impl::kMaxStringLen) v.resize(script_impl::kMaxStringLen);
+    if (v.size() > script_impl::kMaxStringLen) v = truncate_utf8_bytes(v, script_impl::kMaxStringLen);
     BehaviorValue out;
     out.type = BehaviorType::String;
     out.str = std::move(v);
@@ -1321,11 +1326,17 @@ bool run_behavior_handler(const BehaviorProgram& program, BehaviorContext& ctx,
     ctx.last_error.clear();
     script_impl::ExecState st(*program.impl, ctx);
     if (!ctx.initialized) {
-        ctx.initialized = true;
+        // Snapshot so a failed top-level init can be retried without leaking partial state.
+        auto saved_vars = ctx.vars;
+        auto saved_overrides = ctx.overrides;
         if (!st.exec_block(program.impl->top_stmts, false)) {
+            ctx.vars = std::move(saved_vars);
+            ctx.overrides = std::move(saved_overrides);
+            ctx.initialized = false;
             ctx.last_error = "script error (init): " + st.error;
             return false;
         }
+        ctx.initialized = true;
     }
     auto found = program.impl->func_index.find(handler_name);
     if (found == program.impl->func_index.end()) return true;

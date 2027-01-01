@@ -26,7 +26,7 @@ The core philosophy is **explicit separation of authority**: Sailfin owns applic
 - Unified `'WDE2'` (backward-compatible with `'WDE1'`) flat command stream supporting SDF rounded rects, gradients, capsule lines, circular ring gauges, grayscale DirectWrite text atlas, user RGBA8 textures, scissor clip stacks, opacity stacks, and 2D transforms.
 - Unified dynamic widget registry combining built-in Sailfin widgets (`clock`, `sysmon`, `status`, `sparkline`, `pomodoro`, `dock`) and unlimited declarative `plugins/*/widget.toml` skins (`compact-stats`, `focus-glow`, `minimal-clock`, `power-pill`, `script-demo`) under a shared atomically persisted `[widget.<id>]` state store (including per-widget `user_flags`), with one-shot eased lerp animations that settle back to zero idle GPU presents.
 - Shared `widget.toml` v1 contract validator (runtime, standalone CLI, packaging/install scripts, and tests) with fixed file conventions (`widget.toml`, `.hscript`, `.hwidget`), optional sandboxed `.hscript` behavior scripting (`on_load` / `on_tick` / `on_click`, element overrides, capability-gated data, bounded execution), runtime capability enforcement (`clock`, `system.metrics`, `battery`, `filesystem.read`, `network`, `media`, `process`) with Manager Panel toggles for safe capabilities, hot reload via file timestamps, `.hwidget` packaging/installation with mandatory SHA-256 verification, single-instance guard, Start-with-Windows toggle, system tray icon, and a self-hosted D3D12 Widget Manager Panel with All/Plugins/Built-in/Issues/Docs filters and dynamic searchable documentation.
-- Pull-based structured logging (`LogRing`), explicit D3D12 device-loss detection/recovery (retaining CPU copies of user textures), host render diagnostics (`wde_host_get_render_stats` for presents, DComp commits, coalesced presents, targets, and upload bytes), event-driven host wait (`wde_host_wait_for_work` sleeping on Win32 messages, the ~250 ms data tick, or active animation frames, with `wde_host_get_wait_stats` wake diagnostics), and automated CTest + `--self-test` verification with D3D12 Debug Layer validation.
+- Pull-based structured logging (`LogRing`), explicit D3D12 device-loss detection/recovery (retaining CPU copies of user textures), host render diagnostics (`wde_host_get_render_stats` for presents, DComp commits, coalesced presents, targets, and upload bytes), event-driven host wait (`wde_host_wait_for_work` sleeping on Win32 messages, the scheduler tick (honoring plugin refresh intervals down to 100 ms and per-second widget updates), active animation frames, or Win32 input, with `wde_host_get_wait_stats` wake diagnostics), and automated CTest + `--self-test` verification with D3D12 Debug Layer validation.
 
 **Out of scope**
 - Cross-platform Linux/macOS desktop backends (Windows x64 desktop first).
@@ -127,7 +127,7 @@ sequenceDiagram
     participant GPU as D3D12 Backend
     participant DWM as Windows DWM
 
-    loop Every host cycle (event-driven wait until Win32 event, 250ms tick, or active animation frame)
+    loop Every host cycle (event-driven wait until Win32 event, scheduler tick, or active animation frame)
         Sched->>Facade: wde_host_pump_messages()
         Win-->>Facade: Normalized events (Resize / DPI / Moved / ZoneClick / Hotkey / DeviceLost)
         Sched->>Facade: wde_host_poll_event()

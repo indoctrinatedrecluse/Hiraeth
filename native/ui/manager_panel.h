@@ -39,6 +39,7 @@ struct ManagerPanelModel {
     std::string docs_query;
     int32_t docs_section = 0;
     int32_t docs_scroll = 0;
+    int32_t list_scroll = 0;
 };
 
 constexpr int32_t kManagerPanelWidth = 580;
@@ -51,6 +52,7 @@ constexpr int32_t kManagerDocsBodyHeight = 580;
 constexpr int32_t kManagerDocsPageLines = 28;
 constexpr int32_t kManagerDocsQueryMax = 64;
 constexpr int32_t kManagerMaxVisibleDocRows = 14;
+constexpr int32_t kManagerMaxVisibleRows = 8;
 
 // Zone ID layout for the dogfooded D3D12 Widget Manager Panel:
 //   100          : Close button (hide panel)

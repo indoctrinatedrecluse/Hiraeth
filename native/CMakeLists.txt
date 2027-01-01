@@ -104,3 +104,13 @@ if(MSVC)
     target_compile_options(wde_validate_manifest PRIVATE /W4 /permissive- /EHsc)
 endif()
 add_test(NAME wde_validate_manifest_shipped COMMAND wde_validate_manifest "${CMAKE_CURRENT_SOURCE_DIR}/../plugins")
+
+find_program(WDE_POWERSHELL_EXE NAMES powershell.exe)
+if(WDE_POWERSHELL_EXE)
+    add_test(NAME wde_tooling_script_tests
+        COMMAND "${WDE_POWERSHELL_EXE}" -NoProfile -ExecutionPolicy Bypass -File
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling_script_tests.ps1"
+                -RepoRoot "${CMAKE_CURRENT_SOURCE_DIR}/.."
+                -Validator "$<TARGET_FILE:wde_validate_manifest>")
+    set_tests_properties(wde_tooling_script_tests PROPERTIES TIMEOUT 120)
+endif()

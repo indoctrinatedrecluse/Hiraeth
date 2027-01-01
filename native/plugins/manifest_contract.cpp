@@ -257,13 +257,27 @@ std::string utf8_from_path(const std::filesystem::path& p) {
 
 void ManifestValidationResult::add(ManifestDiagnostic::Severity severity, int line, std::string section, std::string key, std::string message) {
     if (severity == ManifestDiagnostic::Severity::Error) ok = false;
-    if (diagnostics.size() >= kMaxDiagnostics) return;
     ManifestDiagnostic d;
     d.severity = severity;
     d.line = line;
     d.section = std::move(section);
     d.key = std::move(key);
     d.message = std::move(message);
+    if (diagnostics.size() >= kMaxDiagnostics) {
+        if (severity == ManifestDiagnostic::Severity::Error) {
+            // Never hide an error behind an earlier warning quota.
+            for (size_t i = diagnostics.size(); i > 0; --i) {
+                if (diagnostics[i - 1].severity == ManifestDiagnostic::Severity::Warning) {
+                    diagnostics[i - 1] = std::move(d);
+                    return;
+                }
+            }
+            dropped_errors++;
+        } else {
+            dropped_warnings++;
+        }
+        return;
+    }
     diagnostics.push_back(std::move(d));
 }
 
@@ -275,7 +289,7 @@ bool ManifestValidationResult::has_errors() const {
 }
 
 uint32_t ManifestValidationResult::error_count() const {
-    uint32_t n = 0;
+    uint32_t n = dropped_errors;
     for (const auto& d : diagnostics) {
         if (d.severity == ManifestDiagnostic::Severity::Error) ++n;
     }
@@ -283,7 +297,7 @@ uint32_t ManifestValidationResult::error_count() const {
 }
 
 uint32_t ManifestValidationResult::warning_count() const {
-    uint32_t n = 0;
+    uint32_t n = dropped_warnings;
     for (const auto& d : diagnostics) {
         if (d.severity == ManifestDiagnostic::Severity::Warning) ++n;
     }
@@ -292,7 +306,7 @@ uint32_t ManifestValidationResult::warning_count() const {
 
 bool is_valid_plugin_id(const std::string& id) {
     if (id.empty() || id.size() > 64) return false;
-    if (id == "." || id == "..") return false;
+    if (id == "." || id == ".." || id.back() == '.') return false;
     for (char c : id) {
         bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                   (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
@@ -313,7 +327,7 @@ bool is_valid_plugin_version(const std::string& version) {
 
 bool is_valid_ui_id(const std::string& id) {
     if (id.empty() || id.size() > 32) return false;
-    if (id == "." || id == "..") return false;
+    if (id == "." || id == ".." || id.back() == '.') return false;
     for (char c : id) {
         bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                   (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';

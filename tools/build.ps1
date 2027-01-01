@@ -50,7 +50,7 @@ if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 & cmake --build $NativeOut
 if ($LASTEXITCODE -ne 0) { throw "Native build failed ($LASTEXITCODE)" }
 
-Write-Host "[2.5/4] Running C++ hardening & ABI v7 test suite (ctest)..."
+Write-Host "[2.5/4] Running C++ hardening & ABI v8 test suite (ctest)..."
 & $ctestExe --test-dir $NativeOut --output-on-failure
 if ($LASTEXITCODE -ne 0) { throw "C++ hardening tests failed ($LASTEXITCODE)" }
 

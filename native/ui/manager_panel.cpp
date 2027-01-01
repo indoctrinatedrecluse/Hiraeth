@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <new>
 
 namespace wde {
 namespace {
@@ -186,7 +188,9 @@ struct SceneEmitter {
         push_f32(b, r); push_f32(b, g); push_f32(b, bl); push_f32(b, a);
         const uint32_t slen = static_cast<uint32_t>(s.size());
         push_u32(b, slen);
-        const uint32_t aligned = (slen + 3u) & ~3u;
+        const uint64_t aligned64 = (static_cast<uint64_t>(slen) + 3ull) & ~3ull;
+        if (aligned64 > (std::numeric_limits<size_t>::max)() - b.size()) throw std::bad_alloc();
+        const size_t aligned = static_cast<size_t>(aligned64);
         const size_t off = b.size();
         b.resize(off + aligned, 0);
         if (slen > 0) std::memcpy(b.data() + off, s.data(), slen);
@@ -214,9 +218,13 @@ bool build_manager_panel_scene(
     const int32_t visible_issues = issues_view
         ? std::clamp(raw_issue_count, 0, kManagerMaxVisibleIssues)
         : 0;
+    const int32_t entry_count = static_cast<int32_t>(entries.size());
+    const int32_t max_list_scroll = std::max<int32_t>(0, entry_count - kManagerMaxVisibleRows);
+    model.list_scroll = std::clamp(model.list_scroll, 0, max_list_scroll);
+    const int32_t visible_entries = std::min<int32_t>(entry_count, kManagerMaxVisibleRows);
     const int32_t vis_rows = issues_view
         ? std::max<int32_t>(1, visible_issues)
-        : std::max<int32_t>(1, static_cast<int32_t>(entries.size()));
+        : std::max<int32_t>(1, visible_entries);
     const int32_t body_h = docs_view ? kManagerDocsBodyHeight : vis_rows * row_h;
     const int32_t panel_h = body_y + body_h + kManagerFooterHeight;
     out_logical_h = panel_h;
@@ -533,9 +541,11 @@ bool build_manager_panel_scene(
             }
         }
     } else {
-        for (int32_t i = 0; i < static_cast<int32_t>(entries.size()); ++i) {
+        for (int32_t view_row = 0; view_row < visible_entries; ++view_row) {
+            const int32_t i = model.list_scroll + view_row;
+            if (i < 0 || i >= entry_count) break;
             const auto& e = entries[static_cast<size_t>(i)];
-            const float ry = static_cast<float>(body_y + i * row_h);
+            const float ry = static_cast<float>(body_y + view_row * row_h);
 
             em.round_rect(14.0f, ry + 3.0f, static_cast<float>(panel_w - 28), static_cast<float>(row_h - 8), 9.0f,
                           0.10f, 0.14f, 0.21f, 0.78f, 1.0f, 0.28f, 0.38f, 0.52f, 0.30f);
@@ -610,6 +620,17 @@ bool build_manager_panel_scene(
                               1.0f, 0.36f, 0.50f, 0.66f, 0.30f);
                 em.text(533.0f, txt_y, 9.5f, 0.86f, 0.94f, 1.0f, 0.95f, "DIR");
             }
+        }
+        if (entry_count > kManagerMaxVisibleRows) {
+            const float track_y = static_cast<float>(body_y + 4);
+            const float track_h = static_cast<float>(visible_entries * row_h - 8);
+            em.round_rect(static_cast<float>(panel_w - 12), track_y, 4.0f, track_h, 2.0f,
+                          0.16f, 0.22f, 0.32f, 0.70f);
+            const float thumb_h = std::max<float>(18.0f, track_h * static_cast<float>(visible_entries) / static_cast<float>(entry_count));
+            const float thumb_range = std::max<float>(0.0f, track_h - thumb_h);
+            const float thumb_y = track_y + (max_list_scroll > 0 ? thumb_range * static_cast<float>(model.list_scroll) / static_cast<float>(max_list_scroll) : 0.0f);
+            em.round_rect(static_cast<float>(panel_w - 12), thumb_y, 4.0f, thumb_h, 2.0f,
+                          0.52f, 0.72f, 0.96f, 0.92f);
         }
         if (entries.empty()) {
             const float ry = static_cast<float>(body_y);

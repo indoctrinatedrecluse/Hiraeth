@@ -103,7 +103,7 @@ Width/height are **logical pixels** scaled automatically per monitor DPI.
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `refresh_ms` | integer | `1000` | Clamped to `100..86400000` ms (out-of-range is a warning). Honored per plugin at render time: the host polls plugins on its 4 Hz tick and each plugin presents only when its interval has elapsed (so sub-250 ms values run at the scheduler's 4 Hz cadence). |
+| `refresh_ms` | integer | `1000` | Clamped to `100..86400000` ms (out-of-range is a warning). Honored per plugin at render time: the host scheduler wakes at the minimum enabled plugin refresh interval (bounded below by `kMinRefreshMs = 100` ms) and each plugin presents only when its own interval has elapsed. |
 
 ### `[capabilities]`
 
@@ -349,7 +349,7 @@ The Widget Manager Panel (`Ctrl+Alt+Shift+M`) is the loader UI and uses the same
 - **Footer:** `Open Folder` opens the plugins root; `Reload All`; `Reset Pos`; `Reset CT`; `Quit`; and the `Autostart: ON/OFF` toggle with a loaded/issue status summary (`N plugins loaded • no manifest issues` or `• N invalid manifest(s) - see Issues`).
 - **Deterministic scanning & duplicate IDs:** plugin folders are scanned in sorted order. If two valid manifests declare the same `[widget].id`, the first folder wins deterministically and the duplicate folder is listed under **Issues** instead of replacing or colliding with the loaded widget.
 - **Invalid manifests** are skipped at scan time and recorded as issues instead of disappearing silently. Fixing the file and clicking `Reload All` reloads it.
-- **Hot reload:** editing a loaded manifest reloads it automatically when its timestamp changes. If the edited manifest becomes invalid (including a missing/malformed script) **or changes `[widget].id`**, the last valid version stays active and an issue is recorded in the Issues tab until the file validates again with the same id. On a valid reload, the plugin's warning/issue state refreshes, behavior script state is reset with `on_load()` re-run, zones re-register, and the next render tick is immediate. Editing only a `.hscript` file takes effect after `Reload All` (or when the manifest is touched).
+- **Hot reload:** editing a loaded manifest reloads it automatically when its timestamp changes. If the edited manifest becomes invalid (including a missing/malformed script) **or changes `[widget].id`**, the last valid version stays active and an issue is recorded in the Issues tab until the file validates again with the same id. On a valid reload, the plugin's warning/issue state refreshes, behavior script state is reset with `on_load()` re-run, zones re-register, and the next render tick is immediate. Editing only a `.hscript` file also hot-reloads when its timestamp changes: behavior state is reset with `on_load()` re-run and the next render tick is immediate (last valid state is kept if the script fails to compile).
 - **Per-widget custom right-click menus** for plugins provide `Edit widget.toml`, `Open Plugin Folder`, and `Hide This Widget`.
 - Resizable widgets expose right/bottom/corner drag handles and persist `w`/`h`; dragged widgets snap magnetically to work-area edges and siblings.
 - Global hotkeys: **`Ctrl+Alt+Shift+M`** toggles the Manager Panel; **`Ctrl+Alt+Shift+R`** resets click-through on all widgets (recovery for hard click-through widgets).
@@ -376,7 +376,7 @@ Package layout requirements:
 - Validation requires `build/native/wde_validate_manifest.exe` to exist (`tools/build.ps1` builds it). Both scripts accept `-Validator <path>` to override the auto-detected location. The validator checks script existence, size, and syntax in addition to manifest diagnostics.
 - A `.sha256` sidecar (`<hash>  <filename>`) is mandatory for installation; missing or malformed sidecars and hash mismatches are rejected. **SHA-256 verifies integrity against the supplied digest — it does not authenticate the publisher.**
 - Installation extracts entries explicitly into a hidden staging folder with strict path-traversal rejection, entry-count/size caps, and reparse-point checks, validates the manifest, and only then replaces `plugins/<id>/`; an invalid package leaves any existing plugin untouched and cleans up the staging folder.
-- Packaging warns when a plugin declares sensitive capabilities (`process`, `network`, `filesystem.write`, `filesystem.read`, `media`).
+- Packaging warns when a plugin declares sensitive capabilities (`process`, `network`, `filesystem.read`, `media`).
 
 ## Loading Contract vs. UI Implementation Freedom
 

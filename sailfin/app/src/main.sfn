@@ -268,7 +268,11 @@ fn main() -> i32 ![io] {
     let _ = window_set_snap_enabled(host, 1);
 
     let state_path: string = get_state_path();
-    let _ = state_load(host, state_path as *u8, state_path.length as i32);
+    let state_load_rc: i32 = state_load(host, state_path as *u8, state_path.length as i32);
+    let state_writable: boolean = state_load_rc == 0;
+    if !state_writable {
+        print.err("Warning: existing state file could not be read; preserving it and running with defaults");
+    }
 
     if !assert_ok("scene_create", scene_create(ptr_slot as **u8), host) { return 3; }
     let scene: *u8 = sailfin_intrinsic_pointer_read_i64(ptr_slot) as *u8;
@@ -559,9 +563,11 @@ fn main() -> i32 ![io] {
             let _ = registry_tick_and_render(host);
         }
 
-        // Atomic state store save.
-        if !assert_ok("atomic state_save", state_save(host, state_path as *u8, state_path.length as i32), host) {
-            exit_code = 19;
+        // Atomic state store save (skipped when an existing state file failed to load).
+        if state_writable {
+            if !assert_ok("atomic state_save", state_save(host, state_path as *u8, state_path.length as i32), host) {
+                exit_code = 19;
+            }
         }
 
         if host_get_debug_error_count(host) != 0 {
@@ -613,8 +619,11 @@ fn main() -> i32 ![io] {
                     if ea == 7002 { clock_secs = !clock_secs; }
                     rebuild_clock_menu(win_clock, clock_24h, clock_secs);
                     let _ = state_set_user_flags(host, id_c as *u8, id_c.length as i32, pack_clock_flags(clock_24h, clock_secs));
-                    let _ = state_save(host, state_path as *u8, state_path.length as i32);
+                    if state_writable {
+                        let _ = state_save(host, state_path as *u8, state_path.length as i32);
+                    }
                     last_sec = -1;
+                    next_tick_ms = 0;
                 } else if (kind == 13 || kind == 16) && wid == id_pomo_win {
                     let pomo_now_ms: i64 = sys_monotonic_ms();
                     if ea == 8001 || ea == 8101 {
@@ -768,7 +777,7 @@ fn main() -> i32 ![io] {
 
                     if manager_is_visible(host) != 0 { let _ = manager_render(host); }
                 }
-                // Render plugins on the 4 Hz tick; per-plugin refresh_ms throttles actual presents.
+                // Render plugins on the scheduler tick; per-plugin refresh_ms throttles actual presents.
                 let _ = registry_tick_and_render(host);
             }
 
@@ -792,7 +801,9 @@ fn main() -> i32 ![io] {
             }
         }
 
-        let _ = state_save(host, state_path as *u8, state_path.length as i32);
+        if state_writable {
+            let _ = state_save(host, state_path as *u8, state_path.length as i32);
+        }
         let _ = host_get_wait_stats(host, ws_waits as *i64, ws_wakes as *i64, ws_timeouts as *i64, ws_waited as *i64);
         let fw_calls: i64 = sailfin_intrinsic_pointer_read_i64(ws_waits);
         let fw_wakes: i64 = sailfin_intrinsic_pointer_read_i64(ws_wakes);

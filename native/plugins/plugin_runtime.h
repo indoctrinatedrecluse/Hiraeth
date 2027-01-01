@@ -81,6 +81,7 @@ private:
         BehaviorProgram program;
         BehaviorContext context;
         bool active = false;
+        std::string last_error;
     };
 
     bool load_manifest_file(const std::string& path, PluginManifest& out, uint32_t preserve_grants, bool has_preserve, ManifestValidationResult* diag_out = nullptr);
@@ -93,6 +94,9 @@ private:
     const BehaviorState* behavior_for(int32_t index) const;
     void rebuild_behavior_states();
     void init_behavior_state(size_t idx);
+    std::unique_ptr<BehaviorState> build_behavior_state(PluginManifest& pm);
+    static PluginIssue make_issue(const std::string& dir_path, const std::string& manifest_path, const ManifestValidationResult& diag);
+    static void upsert_issue(std::vector<PluginIssue>& issues, PluginIssue issue);
 
     std::string last_scan_dir_;
     std::vector<PluginManifest> plugins_;

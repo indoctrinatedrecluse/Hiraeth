@@ -28,9 +28,35 @@ function Assert-SafePluginId([string]$id) {
     if ($id -notmatch '^[A-Za-z0-9_.-]{1,64}$') {
         throw "Invalid plugin id '$id' (expected ^[A-Za-z0-9_.-]{1,64}$)"
     }
-    if ($id -eq '.' -or $id -eq '..') {
+    if ($id -eq '.' -or $id -eq '..' -or $id.EndsWith('.')) {
         throw "Invalid plugin id '$id'"
     }
+}
+
+function Assert-NoReparsePoints([string]$root) {
+    $rootItem = Get-Item -LiteralPath $root -Force
+    if ($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing path containing reparse point/symlink: $root"
+    }
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($rootItem.FullName)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        foreach ($child in Get-ChildItem -LiteralPath $cur -Force) {
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing path containing reparse point/symlink: $($child.FullName)"
+            }
+            if ($child.PSIsContainer) { $stack.Push($child.FullName) }
+        }
+    }
+}
+
+function Get-WidgetSectionValue([string]$content, [string]$key) {
+    $section = [regex]::Match($content, '(?ms)^\s*\[widget\]\s*\r?$.*?(?=^\s*\[|\z)')
+    if (-not $section.Success) { return $null }
+    $m = [regex]::Match($section.Value, '(?m)^\s*' + [regex]::Escape($key) + '\s*=\s*"([^"]+)"')
+    if (-not $m.Success) { return $null }
+    return $m.Groups[1].Value
 }
 
 if ($Uninstall) {
@@ -125,21 +151,34 @@ try {
             if (-not $seenEntries.Add($targetPath)) {
                 throw "Refusing .hwidget containing duplicate entry: $rawName"
             }
-            $totalBytes += [int64]$entry.Length
-            if ($totalBytes -gt $maxTotalBytes) {
-                throw "Refusing .hwidget exceeding maximum uncompressed size ($maxTotalBytes bytes)"
-            }
             $parentDir = Split-Path -Parent $targetPath
             if ($parentDir) { New-Item -ItemType Directory -Path $parentDir -Force | Out-Null }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $false)
+            $inStream = $entry.Open()
+            try {
+                $outStream = [System.IO.FileStream]::new($targetPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                try {
+                    $buffer = New-Object byte[] 65536
+                    while (($read = $inStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                        $totalBytes += [int64]$read
+                        if ($totalBytes -gt $maxTotalBytes) {
+                            throw "Refusing .hwidget exceeding maximum uncompressed size ($maxTotalBytes bytes)"
+                        }
+                        $outStream.Write($buffer, 0, $read)
+                    }
+                } finally {
+                    $outStream.Dispose()
+                }
+            } finally {
+                $inStream.Dispose()
+            }
         }
     } finally {
         $zip.Dispose()
     }
-    $reparse = Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint }
-    if ($reparse) {
-        throw "Refusing .hwidget containing reparse points/symlinks"
-    }
+    Assert-NoReparsePoints $stage
+} catch {
+    if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+    throw
 } finally {
     if (Test-Path -LiteralPath $zipTmp) { Remove-Item -LiteralPath $zipTmp -Force }
 }
@@ -154,16 +193,48 @@ try {
         throw "Invalid .hwidget package: widget.toml failed shared contract validation"
     }
     $content = Get-Content -LiteralPath $manifest -Raw
-    if ($content -notmatch '(?m)^\s*id\s*=\s*"([^"]+)"') {
+    $manifestId = Get-WidgetSectionValue $content "id"
+    if (-not $manifestId) {
         throw "Invalid .hwidget package: widget.toml missing [widget].id"
     }
-    $manifestId = $Matches[1]
     Assert-SafePluginId $manifestId
     if ($manifestId -ne $id) {
         throw "Package filename id '$id' does not match manifest [widget].id '$manifestId'"
     }
-    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
-    Move-Item -LiteralPath $stage -Destination $dest
+    if (Test-Path -LiteralPath $PluginsDir) {
+        $pluginsItem = Get-Item -LiteralPath $PluginsDir -Force
+        if ($pluginsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to install into reparse point/symlink plugins directory: $PluginsDir"
+        }
+    }
+    $backup = Join-Path $PluginsDir (".backup-" + $id + "-" + [guid]::NewGuid().ToString("N"))
+    $movedOld = $false
+    $installed = $false
+    try {
+        if (Test-Path -LiteralPath $dest) {
+            $destItem = Get-Item -LiteralPath $dest -Force
+            if ($destItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to replace reparse point/symlink plugin directory: $dest"
+            }
+            Assert-NoReparsePoints $dest
+            Move-Item -LiteralPath $dest -Destination $backup
+            $movedOld = $true
+        }
+        try {
+            Move-Item -LiteralPath $stage -Destination $dest
+            $installed = $true
+        } catch {
+            if ($movedOld -and (Test-Path -LiteralPath $backup)) {
+                if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+                Move-Item -LiteralPath $backup -Destination $dest
+            }
+            throw
+        }
+    } finally {
+        if ($installed -and $movedOld -and (Test-Path -LiteralPath $backup)) {
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
     if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
     $manifest = Join-Path $dest "widget.toml"
 } catch {

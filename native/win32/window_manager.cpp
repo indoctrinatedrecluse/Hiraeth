@@ -107,7 +107,8 @@ void show_context_menu(HWND hwnd, NativeWindow* state, POINT screen_pt) {
     const bool desk = (state->flags & WDE_WIN_DESKTOP_ZORDER) != 0u && !top;
 
     if (!state->custom_menu_items.empty()) {
-        for (size_t i = 0; i < state->custom_menu_items.size() && i < 32; ++i) {
+        const size_t max_custom_items = 64;
+        for (size_t i = 0; i < state->custom_menu_items.size() && i < max_custom_items; ++i) {
             const auto& ci = state->custom_menu_items[i];
             std::wstring wlbl = utf8_to_wide(ci.label_utf8);
             AppendMenuW(menu, MF_STRING | (ci.checked ? MF_CHECKED : 0),
@@ -129,6 +130,7 @@ void show_context_menu(HWND hwnd, NativeWindow* state, POINT screen_pt) {
     SetForegroundWindow(hwnd);
     UINT cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, screen_pt.x, screen_pt.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
 
     if (cmd >= kMenuCustomBase && cmd < kMenuCustomBase + static_cast<UINT>(state->custom_menu_items.size())) {
         const auto& ci = state->custom_menu_items[cmd - kMenuCustomBase];
@@ -274,8 +276,14 @@ LRESULT CALLBACK widget_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_MOVE: {
-            state->x = static_cast<int32_t>(static_cast<short>(LOWORD(lParam)));
-            state->y = static_cast<int32_t>(static_cast<short>(HIWORD(lParam)));
+            RECT r{};
+            if (GetWindowRect(hwnd, &r)) {
+                state->x = r.left;
+                state->y = r.top;
+            } else {
+                state->x = static_cast<int32_t>(static_cast<short>(LOWORD(lParam)));
+                state->y = static_cast<int32_t>(static_cast<short>(HIWORD(lParam)));
+            }
             return 0;
         }
 

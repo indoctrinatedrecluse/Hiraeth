@@ -15,7 +15,11 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -173,8 +177,10 @@ bool sys_write_file_utf8(const uint8_t* path_utf8, uint32_t path_len, const uint
         const std::wstring dir = wpath.substr(0, slash);
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     }
-    // Atomic write: write to .tmp sibling then MoveFileExW(MOVEFILE_REPLACE_EXISTING) so crashes never corrupt state.
-    const std::wstring tmp_path = wpath + L".tmp";
+    // Atomic write: unique sibling temp then MoveFileExW(MOVEFILE_REPLACE_EXISTING) so crashes never corrupt state.
+    static std::atomic<uint64_t> s_tmp_seq{ 0 };
+    const std::wstring tmp_path = wpath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+        std::to_wstring(GetCurrentThreadId()) + L"." + std::to_wstring(s_tmp_seq.fetch_add(1, std::memory_order_relaxed));
     HANDLE h = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
@@ -185,10 +191,15 @@ bool sys_write_file_utf8(const uint8_t* path_utf8, uint32_t path_len, const uint
         DeleteFileW(tmp_path.c_str());
         return false;
     }
-    return MoveFileExW(tmp_path.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == TRUE;
+    if (MoveFileExW(tmp_path.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != TRUE) {
+        DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    return true;
 }
 
 namespace {
+std::mutex g_net_mutex;
 uint64_t g_net_prev_rx = 0;
 uint64_t g_net_prev_tx = 0;
 uint64_t g_net_prev_ms = 0;
@@ -214,6 +225,7 @@ void sys_get_battery(int32_t& percent, int32_t& charging, int32_t& has_battery) 
 }
 
 void sys_get_network_kbps(int32_t& down_kbps, int32_t& up_kbps) {
+    std::lock_guard<std::mutex> lock(g_net_mutex);
     PMIB_IF_TABLE2 table = nullptr;
     if (GetIfTable2(&table) == NO_ERROR && table != nullptr) {
         uint64_t rx = 0, tx = 0;
@@ -231,8 +243,11 @@ void sys_get_network_kbps(int32_t& down_kbps, int32_t& up_kbps) {
             if (dt_s > 0.05) {
                 const uint64_t drx = (rx >= g_net_prev_rx) ? (rx - g_net_prev_rx) : 0;
                 const uint64_t dtx = (tx >= g_net_prev_tx) ? (tx - g_net_prev_tx) : 0;
-                g_last_down_kbps = static_cast<int32_t>((static_cast<double>(drx) / 1024.0) / dt_s);
-                g_last_up_kbps   = static_cast<int32_t>((static_cast<double>(dtx) / 1024.0) / dt_s);
+                const double max_kbps = static_cast<double>(std::numeric_limits<int32_t>::max());
+                const double down = (static_cast<double>(drx) / 1024.0) / dt_s;
+                const double up = (static_cast<double>(dtx) / 1024.0) / dt_s;
+                g_last_down_kbps = static_cast<int32_t>(std::clamp(std::isfinite(down) ? down : 0.0, 0.0, max_kbps));
+                g_last_up_kbps = static_cast<int32_t>(std::clamp(std::isfinite(up) ? up : 0.0, 0.0, max_kbps));
             }
         }
         g_net_prev_rx = rx;
@@ -263,9 +278,17 @@ bool sys_open_shell_utf8(const uint8_t* target_utf8, uint32_t len) {
 }
 
 bool sys_get_autostart() {
-    wchar_t buf[MAX_PATH * 2]{};
+    wchar_t buf[MAX_PATH * 4]{};
     DWORD sz = sizeof(buf);
-    return RegGetValueW(HKEY_CURRENT_USER, kRunRegPath, kRunValueName, RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunRegPath, kRunValueName, RRF_RT_REG_SZ, nullptr, buf, &sz) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t exe[MAX_PATH * 2]{};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(sizeof(exe) / sizeof(exe[0])));
+    if (n == 0 || n >= sizeof(exe) / sizeof(exe[0])) return false;
+    const std::wstring exe_path(exe, n);
+    const std::wstring quoted = L"\"" + exe_path + L"\"";
+    return _wcsicmp(buf, quoted.c_str()) == 0 || _wcsicmp(buf, exe_path.c_str()) == 0;
 }
 
 bool sys_set_autostart(bool enabled) {
@@ -362,6 +385,13 @@ bool sys_read_file_all_utf8(const std::string& path_utf8, std::string& out_text,
     }
     CloseHandle(h);
     return true;
+}
+
+bool sys_file_exists_utf8(const std::string& path_utf8) {
+    const std::wstring wpath = utf8_to_wide(reinterpret_cast<const uint8_t*>(path_utf8.data()), static_cast<uint32_t>(path_utf8.size()));
+    if (wpath.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(wpath.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 bool sys_get_state_path_utf8(uint8_t* buf, uint32_t cap, uint32_t& out_len) {

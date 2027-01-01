@@ -137,8 +137,13 @@ bool PluginManager::load_manifest_file(const std::string& path, PluginManifest& 
         const size_t slash = path.find_last_of("\\/");
         m.dir_path = (slash != std::string::npos) ? path.substr(0, slash) : ".";
     }
+    if (!m.script_file.empty()) {
+        uint64_t sft = 0;
+        const std::string script_path = m.dir_path + "\\" + m.script_file;
+        if (get_file_write_time(script_path, sft)) m.last_script_write_time = sft;
+    }
     if (has_preserve) {
-        m.granted_caps = preserve_grants;
+        m.granted_caps = preserve_grants & (m.required_caps | m.optional_caps) & kKnownPluginCaps;
     } else {
         // Default safe grant policy: only explicitly requested safe read-only caps are auto-granted.
         m.granted_caps = (m.required_caps | m.optional_caps) & kSafeDefaultCaps;
@@ -148,7 +153,7 @@ bool PluginManager::load_manifest_file(const std::string& path, PluginManifest& 
     return true;
 }
 
-void PluginManager::record_issue(const std::string& dir_path, const std::string& manifest_path, const ManifestValidationResult& diag) {
+PluginIssue PluginManager::make_issue(const std::string& dir_path, const std::string& manifest_path, const ManifestValidationResult& diag) {
     PluginIssue issue;
     issue.dir_path = dir_path;
     issue.manifest_path = manifest_path;
@@ -158,13 +163,21 @@ void PluginManager::record_issue(const std::string& dir_path, const std::string&
     issue.warning_count = diag.warning_count();
     if (!diag.ok && issue.error_count == 0) issue.error_count = 1;
     issue.diagnostics = diag.diagnostics;
-    for (auto& existing : issues_) {
-        if (existing.manifest_path == manifest_path) {
+    return issue;
+}
+
+void PluginManager::upsert_issue(std::vector<PluginIssue>& issues, PluginIssue issue) {
+    for (auto& existing : issues) {
+        if (existing.manifest_path == issue.manifest_path) {
             existing = std::move(issue);
             return;
         }
     }
-    if (issues_.size() < kMaxDiagnostics) issues_.push_back(std::move(issue));
+    if (issues.size() < kMaxDiagnostics) issues.push_back(std::move(issue));
+}
+
+void PluginManager::record_issue(const std::string& dir_path, const std::string& manifest_path, const ManifestValidationResult& diag) {
+    upsert_issue(issues_, make_issue(dir_path, manifest_path, diag));
 }
 
 void PluginManager::clear_issue_for_manifest(const std::string& manifest_path) {
@@ -174,76 +187,115 @@ void PluginManager::clear_issue_for_manifest(const std::string& manifest_path) {
 }
 
 int32_t PluginManager::scan_directory(const std::string& dir_utf8, std::string& err_out) {
-    last_scan_dir_ = dir_utf8;
-    std::vector<PluginManifest> previous = std::move(plugins_);
-    plugins_.clear();
-    issues_.clear();
-    behavior_.clear();
-
-    std::wstring pattern = utf8_to_wide(dir_utf8) + L"\\*";
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) {
+    const std::wstring wdir = utf8_to_wide(dir_utf8);
+    if (wdir.empty()) {
+        err_out = "Plugin directory path is empty or invalid UTF-8";
+        return 0;
+    }
+    const DWORD dir_attrs = GetFileAttributesW(wdir.c_str());
+    if (dir_attrs == INVALID_FILE_ATTRIBUTES || (dir_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         err_out = "Plugin directory not found: " + dir_utf8;
         return 0;
     }
-    std::vector<std::string> sub_dirs;
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
-        // Skip symlinks/junctions so plugin discovery cannot escape PluginsDir.
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
-        std::wstring dname(fd.cFileName);
-        if (dname == L"." || dname == L"..") continue;
-        sub_dirs.push_back(dir_utf8 + "\\" + wide_to_utf8(dname));
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    std::sort(sub_dirs.begin(), sub_dirs.end());
 
-    for (const auto& sub_dir : sub_dirs) {
-        std::string manifest_path = sub_dir + "\\" + kWidgetManifestFileName;
-        if (!file_exists_utf8(manifest_path)) continue;
-
-        ManifestValidationResult diag;
-        PluginManifest pm{};
-        if (load_manifest_file(manifest_path, pm, 0, false, &diag)) {
-            bool duplicate = false;
-            std::string first_dir;
-            for (const auto& existing : plugins_) {
-                if (existing.id == pm.id) {
-                    duplicate = true;
-                    first_dir = existing.dir_path;
-                    break;
-                }
-            }
-            if (duplicate) {
-                ManifestValidationResult dup_diag;
-                dup_diag.add(ManifestDiagnostic::Severity::Error, 0, "widget", "id",
-                             "duplicate widget id '" + pm.id + "' (already loaded from '" +
-                             dir_name_from_path(first_dir) + "')");
-                record_issue(sub_dir, manifest_path, dup_diag);
-                continue;
-            }
-            for (const auto& old : previous) {
-                if (old.id == pm.id) {
-                    pm.enabled = old.enabled;
-                    pm.granted_caps = old.granted_caps;
-                    pm.denied_attempts = old.denied_attempts;
-                    break;
-                }
-            }
-            plugins_.push_back(std::move(pm));
-        } else {
-            record_issue(sub_dir, manifest_path, diag);
+    try {
+        std::wstring pattern = wdir + L"\\*";
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) {
+            err_out = "Plugin directory not found: " + dir_utf8;
+            return 0;
         }
+        struct FindCloser {
+            HANDLE handle;
+            ~FindCloser() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
+        } closer{h};
+
+        std::vector<std::string> sub_dirs;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+            // Skip symlinks/junctions so plugin discovery cannot escape PluginsDir.
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+            std::wstring dname(fd.cFileName);
+            if (dname == L"." || dname == L"..") continue;
+            sub_dirs.push_back(dir_utf8 + "\\" + wide_to_utf8(dname));
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        closer.handle = INVALID_HANDLE_VALUE;
+        std::sort(sub_dirs.begin(), sub_dirs.end());
+
+        // Build all results into locals first; member state is only replaced once the
+        // entire scan (including behavior compilation) succeeds.
+        std::vector<PluginManifest> loaded_plugins;
+        std::vector<PluginIssue> loaded_issues;
+
+        for (const auto& sub_dir : sub_dirs) {
+            const std::string manifest_path = sub_dir + "\\" + kWidgetManifestFileName;
+            if (!file_exists_utf8(manifest_path)) continue;
+
+            ManifestValidationResult diag;
+            PluginManifest pm{};
+            if (load_manifest_file(manifest_path, pm, 0, false, &diag)) {
+                bool duplicate = false;
+                std::string first_dir;
+                for (const auto& existing : loaded_plugins) {
+                    if (existing.id == pm.id) {
+                        duplicate = true;
+                        first_dir = existing.dir_path;
+                        break;
+                    }
+                }
+                if (duplicate) {
+                    ManifestValidationResult dup_diag;
+                    dup_diag.add(ManifestDiagnostic::Severity::Error, 0, "widget", "id",
+                                 "duplicate widget id '" + pm.id + "' (already loaded from '" +
+                                 dir_name_from_path(first_dir) + "')");
+                    upsert_issue(loaded_issues, make_issue(sub_dir, manifest_path, dup_diag));
+                    continue;
+                }
+                for (const auto& old : plugins_) {
+                    if (old.id == pm.id) {
+                        pm.enabled = old.enabled;
+                        pm.granted_caps = old.granted_caps & (pm.required_caps | pm.optional_caps) & kKnownPluginCaps;
+                        pm.denied_attempts = old.denied_attempts;
+                        break;
+                    }
+                }
+                loaded_plugins.push_back(std::move(pm));
+            } else {
+                upsert_issue(loaded_issues, make_issue(sub_dir, manifest_path, diag));
+            }
+        }
+        std::sort(loaded_plugins.begin(), loaded_plugins.end(), [](const PluginManifest& a, const PluginManifest& b) {
+            return a.id < b.id;
+        });
+        std::sort(loaded_issues.begin(), loaded_issues.end(), [](const PluginIssue& a, const PluginIssue& b) {
+            return a.dir_name < b.dir_name;
+        });
+
+        std::vector<std::unique_ptr<BehaviorState>> loaded_behavior;
+        loaded_behavior.reserve(loaded_plugins.size());
+        for (auto& pm : loaded_plugins) {
+            loaded_behavior.push_back(build_behavior_state(pm));
+        }
+
+        last_scan_dir_ = dir_utf8;
+        plugins_.swap(loaded_plugins);
+        issues_.swap(loaded_issues);
+        behavior_.swap(loaded_behavior);
+        err_out.clear();
+        return static_cast<int32_t>(plugins_.size());
+    } catch (const std::bad_alloc&) {
+        err_out = "Plugin scan failed: out of memory";
+        return 0;
+    } catch (const std::exception& ex) {
+        err_out = std::string("Plugin scan failed: ") + ex.what();
+        return 0;
+    } catch (...) {
+        err_out = "Plugin scan failed: unknown error";
+        return 0;
     }
-    std::sort(plugins_.begin(), plugins_.end(), [](const PluginManifest& a, const PluginManifest& b) {
-        return a.id < b.id;
-    });
-    std::sort(issues_.begin(), issues_.end(), [](const PluginIssue& a, const PluginIssue& b) {
-        return a.dir_name < b.dir_name;
-    });
-    rebuild_behavior_states();
-    return static_cast<int32_t>(plugins_.size());
 }
 
 PluginManager::BehaviorState* PluginManager::behavior_for(int32_t index) {
@@ -264,23 +316,31 @@ void PluginManager::rebuild_behavior_states() {
     }
 }
 
-void PluginManager::init_behavior_state(size_t idx) {
-    if (idx >= plugins_.size()) return;
-    if (behavior_.size() <= idx) behavior_.resize(idx + 1);
+std::unique_ptr<PluginManager::BehaviorState> PluginManager::build_behavior_state(PluginManifest& pm) {
     auto state = std::make_unique<BehaviorState>();
-    PluginManifest& pm = plugins_[idx];
     if (!pm.script_file.empty()) {
         std::string source;
         const std::string script_path = pm.dir_path + "\\" + pm.script_file;
         std::string compile_err;
-        if (read_script_file(script_path, source) &&
-            compile_behavior_script(source, state->program, compile_err)) {
+        if (!read_script_file(script_path, source)) {
+            state->last_error = "failed to read script file '" + pm.script_file + "'";
+        } else if (!compile_behavior_script(source, state->program, compile_err)) {
+            state->last_error = "script compile error: " + compile_err;
+        } else {
             state->active = true;
             reset_behavior_context(state->context, &pm, &pm.denied_attempts);
-            run_behavior_handler(state->program, state->context, "on_load", {});
+            if (!run_behavior_handler(state->program, state->context, "on_load", {})) {
+                state->last_error = state->context.last_error;
+            }
         }
     }
-    behavior_[idx] = std::move(state);
+    return state;
+}
+
+void PluginManager::init_behavior_state(size_t idx) {
+    if (idx >= plugins_.size()) return;
+    if (behavior_.size() <= idx) behavior_.resize(idx + 1);
+    behavior_[idx] = build_behavior_state(plugins_[idx]);
 }
 
 PluginManifest* PluginManager::get(int32_t index) {
@@ -309,15 +369,19 @@ bool PluginManager::set_enabled(int32_t index, bool enabled) {
 bool PluginManager::set_capability_grant(int32_t index, uint32_t cap_bit, bool granted) {
     auto* p = get(index);
     if (!p) return false;
+    const uint32_t declared = (p->required_caps | p->optional_caps) & kKnownPluginCaps;
+    if (cap_bit == 0u || (cap_bit & ~kKnownPluginCaps) != 0u || (cap_bit & ~declared) != 0u) return false;
     if (granted) p->granted_caps |= cap_bit;
     else p->granted_caps &= ~cap_bit;
+    p->granted_caps &= declared;
     return true;
 }
 
 bool PluginManager::set_capability_mask(int32_t index, uint32_t mask) {
     auto* p = get(index);
     if (!p) return false;
-    p->granted_caps = mask;
+    const uint32_t declared = (p->required_caps | p->optional_caps) & kKnownPluginCaps;
+    p->granted_caps = mask & declared;
     return true;
 }
 
@@ -463,8 +527,10 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
         bs->context.denied_attempts = &p->denied_attempts;
         bs->context.data = to_behavior_data(data);
         bs->context.now_ms = static_cast<uint64_t>(GetTickCount64());
-        run_behavior_handler(bs->program, bs->context, "on_tick",
-                             { BehaviorValue::make_number(static_cast<double>(bs->context.now_ms)) });
+        if (!run_behavior_handler(bs->program, bs->context, "on_tick",
+                                  { BehaviorValue::make_number(static_cast<double>(bs->context.now_ms)) })) {
+            bs->last_error = bs->context.last_error;
+        }
     }
 
     out_bytes.clear();
@@ -615,7 +681,7 @@ bool PluginManager::build_scene_bytes(int32_t index, const PluginSceneData& data
             push_f32(out_bytes, el.x); push_f32(out_bytes, el.y); push_f32(out_bytes, el.font_size);
             push_f32(out_bytes, el.r); push_f32(out_bytes, el.g); push_f32(out_bytes, el.b); push_f32(out_bytes, el.a);
             push_u32(out_bytes, slen);
-            uint32_t aligned = (slen + 3u) & ~3u;
+            uint32_t aligned = static_cast<uint32_t>((static_cast<uint64_t>(slen) + 3ull) & ~3ull);
             size_t off = out_bytes.size();
             out_bytes.resize(off + aligned, 0);
             if (slen > 0u) std::memcpy(out_bytes.data() + off, rendered.data(), slen);
@@ -648,47 +714,66 @@ bool PluginManager::run_click(int32_t index, const std::string& zone_id, float x
     args.push_back(BehaviorValue::make_string(zone_id));
     args.push_back(BehaviorValue::make_number(x));
     args.push_back(BehaviorValue::make_number(y));
-    return run_behavior_handler(bs->program, bs->context, "on_click", args);
+    const bool ok = run_behavior_handler(bs->program, bs->context, "on_click", args);
+    if (!ok) bs->last_error = bs->context.last_error;
+    return ok;
 }
 
 int32_t PluginManager::check_hot_reload() {
+    constexpr uint64_t kMissingSentinel = UINT64_MAX;
     int32_t reloaded = 0;
     for (size_t i = 0; i < plugins_.size(); ++i) {
         PluginManifest& p = plugins_[i];
         uint64_t ft = 0;
-        if (!get_file_write_time(p.manifest_path, ft)) continue;
-        if (ft != p.last_write_time) {
-            ManifestValidationResult diag;
-            PluginManifest updated{};
-            if (load_manifest_file(p.manifest_path, updated, p.granted_caps, true, &diag)) {
-                bool id_conflict = (updated.id != p.id);
-                if (!id_conflict) {
-                    for (size_t j = 0; j < plugins_.size(); ++j) {
-                        if (j != i && plugins_[j].id == updated.id) {
-                            id_conflict = true;
-                            break;
-                        }
+        const bool manifest_exists = get_file_write_time(p.manifest_path, ft);
+        if (!manifest_exists) {
+            if (p.last_write_time != kMissingSentinel) {
+                ManifestValidationResult missing_diag;
+                missing_diag.add(ManifestDiagnostic::Severity::Error, 0, "widget", "manifest",
+                                 "hot reload: widget.toml not found (keeping last valid manifest)");
+                record_issue(p.dir_path, p.manifest_path, missing_diag);
+                p.last_write_time = kMissingSentinel;
+            }
+            continue;
+        }
+        uint64_t sft = 0;
+        if (!p.script_file.empty()) {
+            get_file_write_time(p.dir_path + "\\" + p.script_file, sft);
+        }
+        const bool manifest_changed = (p.last_write_time == kMissingSentinel) || (ft != p.last_write_time);
+        const bool script_changed = (!p.script_file.empty() && sft != p.last_script_write_time);
+        if (!manifest_changed && !script_changed) continue;
+        ManifestValidationResult diag;
+        PluginManifest updated{};
+        if (load_manifest_file(p.manifest_path, updated, p.granted_caps, true, &diag)) {
+            bool id_conflict = (updated.id != p.id);
+            if (!id_conflict) {
+                for (size_t j = 0; j < plugins_.size(); ++j) {
+                    if (j != i && plugins_[j].id == updated.id) {
+                        id_conflict = true;
+                        break;
                     }
                 }
-                if (id_conflict) {
-                    ManifestValidationResult id_diag;
-                    id_diag.add(ManifestDiagnostic::Severity::Error, 0, "widget", "id",
-                                "hot reload rejected: [widget].id cannot change from '" + p.id +
-                                "' to '" + updated.id + "'");
-                    record_issue(p.dir_path, p.manifest_path, id_diag);
-                    p.last_write_time = ft;
-                    continue;
-                }
-                clear_issue_for_manifest(p.manifest_path);
-                updated.enabled = p.enabled;
-                updated.denied_attempts = p.denied_attempts;
-                p = std::move(updated);
-                init_behavior_state(i);
-                reloaded++;
-            } else {
-                record_issue(p.dir_path, p.manifest_path, diag);
-                p.last_write_time = ft;
             }
+            if (id_conflict) {
+                ManifestValidationResult id_diag;
+                id_diag.add(ManifestDiagnostic::Severity::Error, 0, "widget", "id",
+                            "hot reload rejected: [widget].id cannot change from '" + p.id +
+                            "' to '" + updated.id + "'");
+                record_issue(p.dir_path, p.manifest_path, id_diag);
+                p.last_write_time = ft;
+                continue;
+            }
+            clear_issue_for_manifest(p.manifest_path);
+            updated.enabled = p.enabled;
+            updated.denied_attempts = p.denied_attempts;
+            p = std::move(updated);
+            init_behavior_state(i);
+            reloaded++;
+        } else {
+            record_issue(p.dir_path, p.manifest_path, diag);
+            p.last_write_time = ft;
+            if (!script_changed) p.last_script_write_time = sft;
         }
     }
     return reloaded;
@@ -709,6 +794,9 @@ std::string PluginManager::format_info(int32_t index) const {
         << " zones=" << p->zones.size()
         << " script=" << (p->script_file.empty() ? 0 : 1)
         << " warnings=" << p->warning_count;
+    if (const BehaviorState* bs = behavior_for(index)) {
+        if (!bs->last_error.empty()) oss << " error=" << bs->last_error;
+    }
     return oss.str();
 }
 

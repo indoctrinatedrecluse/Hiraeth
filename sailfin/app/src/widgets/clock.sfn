@@ -145,7 +145,8 @@ fn render_clock_widget(
     if show_seconds {
         time_str = time_str + ":" + pad2(second);
     }
-    let date_str: string = int_to_string(year as i64) + "-" + pad2(month) + "-" + pad2(day) + suffix;
+    time_str = time_str + suffix;
+    let date_str: string = int_to_string(year as i64) + "-" + pad2(month) + "-" + pad2(day);
     let label: string = "HIRAETH CLOCK";
 
     let _ = scene_text_utf8(scene, 138.0, 32.0, 11.0, 0.45, 0.78, 0.90, 0.90, label as *u8, label.length as i32);

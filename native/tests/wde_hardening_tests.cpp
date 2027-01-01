@@ -13,12 +13,15 @@
 #include "../ui/manager_panel.h"
 #include "../ui/widget_docs.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -70,6 +73,67 @@ void write_file(const std::filesystem::path& p, const std::string& content) {
     std::filesystem::create_directories(p.parent_path());
     std::ofstream out(p, std::ios::binary | std::ios::trunc);
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+std::string read_file(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    std::string out;
+    char buf[4096];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        out.append(buf, static_cast<size_t>(in.gcount()));
+    }
+    return out;
+}
+
+const uint8_t* utf8_ptr(const std::string& s) {
+    return reinterpret_cast<const uint8_t*>(s.c_str());
+}
+
+uint32_t utf8_len(const std::string& s) {
+    return static_cast<uint32_t>(s.size());
+}
+
+void append_u32le(std::vector<uint8_t>& v, uint32_t u) {
+    v.push_back(static_cast<uint8_t>(u & 0xFFu));
+    v.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+    v.push_back(static_cast<uint8_t>((u >> 16) & 0xFFu));
+    v.push_back(static_cast<uint8_t>((u >> 24) & 0xFFu));
+}
+
+void append_f32le(std::vector<uint8_t>& v, float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    append_u32le(v, bits);
+}
+
+void bump_mtime(const std::filesystem::path& p, int seconds) {
+    auto ft = std::filesystem::last_write_time(p);
+    std::filesystem::last_write_time(p, ft + std::chrono::seconds(seconds));
+}
+
+std::string plugin_info(WidgetHost* h, int32_t index) {
+    uint8_t buf[2048]{};
+    uint32_t n = 0;
+    if (wde_plugin_get_info_utf8(h, index, buf, static_cast<uint32_t>(sizeof(buf)), &n) != WDE_OK) return {};
+    if (n >= sizeof(buf)) n = static_cast<uint32_t>(sizeof(buf) - 1);
+    return std::string(reinterpret_cast<const char*>(buf), n);
+}
+
+std::string plugin_issue_name(WidgetHost* h, int32_t index) {
+    uint8_t buf[512]{};
+    uint32_t n = 0;
+    if (wde_plugin_get_issue_name_utf8(h, index, buf, static_cast<uint32_t>(sizeof(buf)), &n) != WDE_OK) return {};
+    if (n >= sizeof(buf)) n = static_cast<uint32_t>(sizeof(buf) - 1);
+    return std::string(reinterpret_cast<const char*>(buf), n);
+}
+
+std::string plugin_issue_summary(WidgetHost* h, int32_t index) {
+    uint8_t buf[1024]{};
+    uint32_t n = 0;
+    if (wde_plugin_get_issue_summary_utf8(h, index, buf, static_cast<uint32_t>(sizeof(buf)), &n) != WDE_OK) return {};
+    if (n >= sizeof(buf)) n = static_cast<uint32_t>(sizeof(buf) - 1);
+    return std::string(reinterpret_cast<const char*>(buf), n);
 }
 
 }  // namespace
@@ -1212,6 +1276,904 @@ fn on_click(zone, x, y) {
                     new_cpu_ms, new_cpu_pct, old_loops, old_wake_rate, old_cpu_ms, old_cpu_pct);
 
         wde_window_set_mode(win, orig_mode);
+    }
+
+    // 8d. Audit regressions: scene/renderer hardening (limits, depth, NaN, opacity dirty state, resize, attach)
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        auto make_header = [](const char* magic, uint32_t version) {
+            std::vector<uint8_t> v(12, 0);
+            v[0] = static_cast<uint8_t>(magic[0]);
+            v[1] = static_cast<uint8_t>(magic[1]);
+            v[2] = static_cast<uint8_t>(magic[2]);
+            v[3] = static_cast<uint8_t>(magic[3]);
+            v[4] = static_cast<uint8_t>(version & 0xFFu);
+            return v;
+        };
+
+        std::vector<uint8_t> short_header(11, 0);
+        check(wde_renderer_submit_scene(ren, short_header.data(), static_cast<uint32_t>(short_header.size())) == WDE_ERR_INVALID_ARG,
+              "scene decoder rejects header shorter than 12 bytes");
+
+        std::vector<uint8_t> oversized(8u * 1024u * 1024u + 1u, 0);
+        oversized[0] = 'W'; oversized[1] = 'D'; oversized[2] = 'E'; oversized[3] = '2'; oversized[4] = 2u;
+        check(wde_renderer_submit_scene(ren, oversized.data(), static_cast<uint32_t>(oversized.size())) == WDE_ERR_LIMIT,
+              "renderer submit rejects >8MiB scene with WDE_ERR_LIMIT");
+
+        std::vector<uint8_t> wde1 = make_header("WDE1", 1u);
+        check(wde_renderer_submit_scene(ren, wde1.data(), static_cast<uint32_t>(wde1.size())) == WDE_OK,
+              "WDE1 v1 empty scene still decodes");
+        std::vector<uint8_t> bad_magic_ver = wde1;
+        bad_magic_ver[0] = 'W'; bad_magic_ver[1] = 'D'; bad_magic_ver[2] = 'E'; bad_magic_ver[3] = '2';
+        check(wde_renderer_submit_scene(ren, bad_magic_ver.data(), static_cast<uint32_t>(bad_magic_ver.size())) == WDE_ERR_INVALID_ARG,
+              "WDE2 scene with version 1 rejected");
+        bad_magic_ver = wde1;
+        bad_magic_ver[4] = 2u;
+        check(wde_renderer_submit_scene(ren, bad_magic_ver.data(), static_cast<uint32_t>(bad_magic_ver.size())) == WDE_ERR_INVALID_ARG,
+              "WDE1 scene with version 2 rejected");
+
+        auto make_raw_text_scene = [&](uint32_t len) {
+            std::vector<uint8_t> v = make_header("WDE2", 2u);
+            v[8] = 1u;
+            append_u32le(v, WDE_CMD_TEXT_UTF8);
+            for (int i = 0; i < 7; ++i) append_f32le(v, 0.0f);
+            append_u32le(v, len);
+            return v;
+        };
+        std::vector<uint8_t> raw_text = make_raw_text_scene(65537u);
+        check(wde_renderer_submit_scene(ren, raw_text.data(), static_cast<uint32_t>(raw_text.size())) == WDE_ERR_INVALID_ARG,
+              "scene decoder rejects text payload above 64KiB");
+        std::vector<uint8_t> trunc_text = make_raw_text_scene(8u);
+        check(wde_renderer_submit_scene(ren, trunc_text.data(), static_cast<uint32_t>(trunc_text.size())) == WDE_ERR_INVALID_ARG,
+              "scene decoder rejects truncated text payload");
+
+        WidgetScene* edge_scene = nullptr;
+        check(wde_scene_create(&edge_scene) == WDE_OK && edge_scene != nullptr, "scene builder edge scene created");
+        const char* dummy_text = "x";
+        const uint8_t* dummy_u8 = reinterpret_cast<const uint8_t*>(dummy_text);
+        check(wde_scene_text_utf8(nullptr, 0, 0, 12, 1, 1, 1, 1, dummy_u8, 1) == WDE_ERR_INVALID_ARG,
+              "scene builder rejects null scene on text");
+        check(wde_scene_text_utf8(edge_scene, 0, 0, 12, 1, 1, 1, 1, nullptr, 1) == WDE_ERR_INVALID_ARG,
+              "scene builder rejects null text pointer with nonzero length");
+        check(wde_scene_text_utf8(edge_scene, 0, 0, 12, 1, 1, 1, 1, dummy_u8, 65537u) == WDE_ERR_LIMIT,
+              "scene builder rejects text payload above 64KiB");
+        wde_scene_destroy(edge_scene);
+
+        WidgetScene* depth_scene = nullptr;
+        check(wde_scene_create(&depth_scene) == WDE_OK && depth_scene != nullptr, "scene builder depth scene created");
+        bool pushes_ok = true;
+        for (int i = 0; i < 64; ++i) pushes_ok = pushes_ok && wde_scene_push_clip(depth_scene, 0, 0, 10, 10) == WDE_OK;
+        check(pushes_ok && wde_scene_submit(depth_scene, ren) == WDE_ERR_INVALID_ARG,
+              "scene decoder rejects clip stack depth 64");
+        wde_scene_reset(depth_scene);
+        pushes_ok = true;
+        for (int i = 0; i < 63; ++i) pushes_ok = pushes_ok && wde_scene_push_clip(depth_scene, 0, 0, 10, 10) == WDE_OK;
+        check(pushes_ok && wde_scene_submit(depth_scene, ren) == WDE_OK && wde_renderer_present(ren, 0) == WDE_OK,
+              "scene decoder accepts clip stack depth 63");
+        wde_scene_reset(depth_scene);
+        pushes_ok = true;
+        for (int i = 0; i < 64; ++i) pushes_ok = pushes_ok && wde_scene_push_opacity(depth_scene, 0.5) == WDE_OK;
+        check(pushes_ok && wde_scene_submit(depth_scene, ren) == WDE_ERR_INVALID_ARG,
+              "scene decoder rejects opacity stack depth 64");
+        wde_scene_reset(depth_scene);
+        pushes_ok = true;
+        for (int i = 0; i < 63; ++i) pushes_ok = pushes_ok && wde_scene_push_opacity(depth_scene, 0.5) == WDE_OK;
+        check(pushes_ok && wde_scene_submit(depth_scene, ren) == WDE_OK && wde_renderer_present(ren, 0) == WDE_OK,
+              "scene decoder accepts opacity stack depth 63");
+        wde_scene_destroy(depth_scene);
+
+        WidgetScene* nan_scene = nullptr;
+        check(wde_scene_create(&nan_scene) == WDE_OK && nan_scene != nullptr, "scene builder NaN scene created");
+        check(wde_scene_clear(nan_scene, qnan, inf, -inf, qnan) == WDE_OK &&
+              wde_scene_set_transform(nan_scene, qnan, inf, -5.0, qnan, qnan) == WDE_OK &&
+              wde_scene_round_rect(nan_scene, 4, 4, 80, 40, qnan, qnan, inf, -inf, qnan,
+                                   2.0, qnan, inf, -inf, qnan) == WDE_OK,
+              "non-finite scene values accepted by scene builder");
+        check(wde_scene_submit(nan_scene, ren) == WDE_OK && wde_renderer_present(ren, 0) == WDE_OK,
+              "scene decoder sanitizes non-finite scene floats without failing");
+        {
+            uint32_t np=0, nan_draws=0, ng=0, na=0;
+            check(wde_renderer_get_stats(ren, &np, &nan_draws, &ng, &na) == WDE_OK && nan_draws >= 1,
+                  "sanitized non-finite scene still draws");
+        }
+        wde_scene_destroy(nan_scene);
+
+        wde_scene_reset(scene);
+        wde_scene_clear(scene, 0, 0, 0, 0);
+        wde_scene_round_rect(scene, 2, 2, 60, 30, 4, 0.3, 0.4, 0.5, 1.0, 0, 0, 0, 0, 0);
+        check(wde_scene_submit(scene, ren) == WDE_OK, "scene submitted for opacity dirty-state checks");
+        uint32_t p_before=0, p_after=0, p_same=0, p_op=0, p_op_same=0, p_restore=0, sd=0, sg=0, sa=0;
+        wde_renderer_get_stats(ren, &p_before, &sd, &sg, &sa);
+        check(wde_renderer_present(ren, 0) == WDE_OK, "present dirty scene");
+        wde_renderer_get_stats(ren, &p_after, &sd, &sg, &sa);
+        check(p_after == p_before + 1, "dirty present increments present_count");
+        check(wde_renderer_present(ren, 0) == WDE_OK, "present clean scene again");
+        wde_renderer_get_stats(ren, &p_same, &sd, &sg, &sa);
+        check(p_same == p_after, "clean present does not increment present_count");
+        check(wde_window_set_opacity(win, qnan) == WDE_ERR_INVALID_ARG &&
+              wde_window_set_opacity(win, inf) == WDE_ERR_INVALID_ARG,
+              "window opacity rejects non-finite values");
+        check(wde_window_set_opacity(win, 0.5) == WDE_OK, "window opacity accepts 0.5");
+        check(wde_renderer_present(ren, 0) == WDE_OK, "present after opacity change");
+        wde_renderer_get_stats(ren, &p_op, &sd, &sg, &sa);
+        check(p_op == p_same + 1, "opacity change marks target dirty and presents");
+        check(wde_renderer_present(ren, 0) == WDE_OK, "repeat present after opacity change");
+        wde_renderer_get_stats(ren, &p_op_same, &sd, &sg, &sa);
+        check(p_op_same == p_op, "repeat present after opacity change is no-op");
+        check(wde_window_set_opacity(win, 2.0) == WDE_OK &&
+              wde_window_set_opacity(win, -1.0) == WDE_OK &&
+              wde_window_set_opacity(win, 0.92) == WDE_OK,
+              "window opacity clamps out-of-range values");
+        check(wde_renderer_present(ren, 0) == WDE_OK, "present after opacity restore");
+        wde_renderer_get_stats(ren, &p_restore, &sd, &sg, &sa);
+        check(p_restore == p_op_same + 1, "restored opacity presents once");
+
+        check(wde_renderer_resize(ren, 0, static_cast<uint32_t>(ph), dpi_s) == WDE_ERR_INVALID_ARG &&
+              wde_renderer_resize(ren, static_cast<uint32_t>(pw), 0, dpi_s) == WDE_ERR_INVALID_ARG &&
+              wde_renderer_resize(ren, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), 0.0) == WDE_ERR_INVALID_ARG &&
+              wde_renderer_resize(ren, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), -1.0) == WDE_ERR_INVALID_ARG &&
+              wde_renderer_resize(ren, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), qnan) == WDE_ERR_INVALID_ARG &&
+              wde_renderer_resize(ren, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), inf) == WDE_ERR_INVALID_ARG,
+              "renderer resize rejects zero size and negative/non-finite DPI");
+        check(wde_renderer_resize(ren, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), dpi_s) == WDE_OK,
+              "renderer resize recovers after invalid arguments");
+
+        WidgetRenderer* dup_ren = ren;
+        check(wde_renderer_attach(host, win, &dup_ren) == WDE_ERR_INVALID_ARG && dup_ren == nullptr,
+              "duplicate renderer attach rejected and clears out handle");
+
+        WidgetScene* limit_scene = nullptr;
+        check(wde_scene_create(&limit_scene) == WDE_OK && limit_scene != nullptr, "scene builder limit scene created");
+        int32_t ok_cmds = 0;
+        int32_t limit_rc = WDE_OK;
+        for (;;) {
+            limit_rc = wde_scene_round_rect(limit_scene, 0, 0, 4, 4, 1, 0.2, 0.3, 0.4, 1.0, 0, 0, 0, 0, 0);
+            if (limit_rc != WDE_OK) break;
+            if (++ok_cmds > 200000) break;
+        }
+        check(limit_rc == WDE_ERR_LIMIT && ok_cmds == 139809,
+              "scene builder stops at exact 8MiB command cap");
+        check(wde_scene_clear(limit_scene, 0, 0, 0, 0) == WDE_OK,
+              "failed scene command rolls back atomically");
+        check(wde_scene_submit(limit_scene, ren) == WDE_OK,
+              "scene at byte cap decodes cleanly");
+        wde_scene_reset(limit_scene);
+        check(wde_scene_clear(limit_scene, 0, 0, 0, 0) == WDE_OK &&
+              wde_scene_submit(limit_scene, ren) == WDE_OK &&
+              wde_renderer_present(ren, 0) == WDE_OK,
+              "scene builder reset recovers after limit");
+        wde_scene_destroy(limit_scene);
+    }
+
+    // 8e. Audit regressions: state store validation, saved builtin state, manager input/scroll
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const std::filesystem::path state_path = std::filesystem::temp_directory_path() / "hiraeth_audit_state_test.cfg";
+        std::filesystem::remove(state_path);
+        const std::string state_s = state_path.string();
+
+        WidgetHost* ah = nullptr;
+        check(wde_host_create(WDE_ADAPTER_LOW_POWER, &ah) == WDE_OK && ah != nullptr,
+              "audit state host created");
+        WidgetWindow* aw = nullptr;
+        const char* aw_title = "AuditStateMgr";
+        check(wde_window_create(ah, 40, 40, 360, 220, WDE_WIN_TRANSPARENT,
+                                reinterpret_cast<const uint8_t*>(aw_title),
+                                static_cast<uint32_t>(std::strlen(aw_title)), &aw) == WDE_OK && aw != nullptr,
+              "audit state shared window created");
+        WidgetRenderer* ar = nullptr;
+        check(wde_renderer_attach(ah, aw, &ar) == WDE_OK && ar != nullptr,
+              "audit state shared renderer attached");
+        check(wde_state_load(ah, utf8_ptr(state_s), utf8_len(state_s)) == WDE_OK,
+              "missing state file initializes empty store");
+
+        const std::string keep = "keep";
+        check(wde_state_set_widget(ah, utf8_ptr(keep), utf8_len(keep), 11, 22, 1,
+                                   static_cast<int32_t>(WDE_WIN_DRAGGABLE), 0.75, 3u, nullptr, 0) == WDE_OK,
+              "state set keep succeeds");
+        int32_t kx=0, ky=0, ken=0, kfl=0; double kop=0; uint32_t kgr=0;
+        check(wde_state_get_widget(ah, utf8_ptr(keep), utf8_len(keep), &kx, &ky, &ken, &kfl, &kop, &kgr) == WDE_OK &&
+              kx == 11 && ky == 22 && ken == 1 && kfl == static_cast<int32_t>(WDE_WIN_DRAGGABLE) &&
+              std::fabs(kop - 0.75) < 1e-4 && kgr == 3u,
+              "state round-trips position, flags, opacity and grants");
+        write_file(state_path, std::string(1024u * 1024u + 64u, 'x'));
+        check(wde_state_load(ah, utf8_ptr(state_s), utf8_len(state_s)) == WDE_ERR_WIN32,
+              "oversized state load returns error");
+        check(wde_state_get_widget(ah, utf8_ptr(keep), utf8_len(keep), &kx, &ky, &ken, &kfl, &kop, &kgr) == WDE_OK &&
+              kx == 11 && ky == 22 && ken == 1,
+              "failed oversized state load preserves in-memory state");
+        check(wde_state_save(ah, nullptr, 0) == WDE_OK,
+              "state_save(nullptr,0) uses preserved loaded path");
+        {
+            const std::string written = read_file(state_path);
+            check(written.find("[widget.keep]") != std::string::npos &&
+                  written.find("x=11") != std::string::npos,
+                  "failed state load preserved previously loaded path");
+        }
+
+        write_file(state_path,
+            "[widget.strict]\n"
+            "x=12junk\n"
+            "y=huge\n"
+            "w=0\n"
+            "h=59\n"
+            "enabled=0\n"
+            "flags=-1\n"
+            "opacity=NaN\n"
+            "[widget.goodst]\n"
+            "x=17\n"
+            "y=-8\n"
+            "w=240\n"
+            "h=100\n"
+            "enabled=0\n"
+            "flags=4\n"
+            "opacity=0.5\n"
+            "granted_caps=7\n"
+            "user_flags=9\n");
+        check(wde_state_load(ah, utf8_ptr(state_s), utf8_len(state_s)) == WDE_OK,
+              "strict state fixture loads");
+        {
+            int32_t st_x=0, st_y=0, st_en=1, st_fl=-1; double st_op=0; uint32_t st_gr=99u;
+            const std::string strict = "strict";
+            check(wde_state_get_widget(ah, utf8_ptr(strict), utf8_len(strict), &st_x, &st_y, &st_en, &st_fl, &st_op, &st_gr) == WDE_OK &&
+                  st_x == 40 && st_y == 40 && st_en == 0 && st_fl == 0 && std::fabs(st_op - 1.0) < 1e-4 && st_gr == 0u,
+                  "malformed state fields fall back to defaults");
+            int32_t gx=0, gy=0, gen=1, gfl=0; double gop=0; uint32_t ggr=0, guf=0;
+            const std::string goodst = "goodst";
+            check(wde_state_get_widget(ah, utf8_ptr(goodst), utf8_len(goodst), &gx, &gy, &gen, &gfl, &gop, &ggr) == WDE_OK &&
+                  gx == 17 && gy == -8 && gen == 0 && gfl == 4 && std::fabs(gop - 0.5) < 1e-4 && ggr == 7u,
+                  "well-formed state fixture parses exactly");
+            check(wde_state_get_user_flags(ah, utf8_ptr(goodst), utf8_len(goodst), &guf) == WDE_OK && guf == 9u,
+                  "state user_flags parsed and returned");
+        }
+
+        const std::string unsafe_id = "bad[id]";
+        const std::string equal_id = "a=b";
+        const std::string space_id = "a b";
+        const std::string long_id(129, 'a');
+        int32_t tmp_i = 0; double tmp_d = 0; uint32_t tmp_u = 0;
+        check(wde_state_set_widget(ah, utf8_ptr(unsafe_id), utf8_len(unsafe_id), 1, 2, 1, 0, 0.5, 0, nullptr, 0) == WDE_ERR_INVALID_ARG &&
+              wde_state_get_widget(ah, utf8_ptr(unsafe_id), utf8_len(unsafe_id), &tmp_i, &tmp_i, &tmp_i, &tmp_i, &tmp_d, &tmp_u) == WDE_ERR_INVALID_ARG &&
+              wde_state_set_user_flags(ah, utf8_ptr(unsafe_id), utf8_len(unsafe_id), 1u) == WDE_ERR_INVALID_ARG &&
+              wde_state_get_user_flags(ah, utf8_ptr(unsafe_id), utf8_len(unsafe_id), &tmp_u) == WDE_ERR_INVALID_ARG &&
+              wde_state_set_user_flags(ah, utf8_ptr(equal_id), utf8_len(equal_id), 1u) == WDE_ERR_INVALID_ARG &&
+              wde_state_set_user_flags(ah, utf8_ptr(space_id), utf8_len(space_id), 1u) == WDE_ERR_INVALID_ARG &&
+              wde_state_set_widget(ah, utf8_ptr(long_id), utf8_len(long_id), 1, 2, 1, 0, 0.5, 0, nullptr, 0) == WDE_ERR_INVALID_ARG &&
+              wde_state_get_widget(ah, nullptr, 0, &tmp_i, &tmp_i, &tmp_i, &tmp_i, &tmp_d, &tmp_u) == WDE_ERR_INVALID_ARG,
+              "state ABI rejects empty/oversized/unsafe widget ids");
+
+        const std::string flagw = "flagw";
+        check(wde_state_set_user_flags(ah, utf8_ptr(flagw), utf8_len(flagw), 123u) == WDE_OK,
+              "state user flags set");
+        std::string mon257(257, 'm');
+        check(wde_state_set_widget(ah, utf8_ptr(flagw), utf8_len(flagw), 1, 2, 1, 0, qnan, 0, nullptr, 0) == WDE_ERR_INVALID_ARG &&
+              wde_state_set_widget(ah, utf8_ptr(flagw), utf8_len(flagw), 1, 2, 1, 0, inf, 0, nullptr, 0) == WDE_ERR_INVALID_ARG &&
+              wde_state_set_widget(ah, utf8_ptr(flagw), utf8_len(flagw), 1, 2, 1, 0, 0.5, 0, nullptr, 5) == WDE_ERR_INVALID_ARG &&
+              wde_state_set_widget(ah, utf8_ptr(flagw), utf8_len(flagw), 1, 2, 1, 0, 0.5, 0,
+                                   reinterpret_cast<const uint8_t*>(mon257.data()), 257) == WDE_ERR_INVALID_ARG,
+              "state set_widget rejects non-finite opacity and invalid monitor ids");
+        check(wde_state_set_widget(ah, utf8_ptr(flagw), utf8_len(flagw), 5, 6, 1, 0, 0.0, 0, nullptr, 0) == WDE_OK,
+              "state set_widget accepts zero opacity for clamping");
+        int32_t fx=0, fy=0, fen=0, ffl=0; double fop=0; uint32_t fgr=0, fuf=0;
+        check(wde_state_get_widget(ah, utf8_ptr(flagw), utf8_len(flagw), &fx, &fy, &fen, &ffl, &fop, &fgr) == WDE_OK &&
+              std::fabs(fop - 0.1) < 1e-4,
+              "state opacity clamped to minimum 0.1");
+        check(wde_state_get_user_flags(ah, utf8_ptr(flagw), utf8_len(flagw), &fuf) == WDE_OK && fuf == 123u,
+              "set_widget preserves user_flags");
+        check(wde_state_set_widget(ah, utf8_ptr(flagw), utf8_len(flagw), 5, 6, 1, 0, 2.0, 0, nullptr, 0) == WDE_OK &&
+              wde_state_get_widget(ah, utf8_ptr(flagw), utf8_len(flagw), &fx, &fy, &fen, &ffl, &fop, &fgr) == WDE_OK &&
+              std::fabs(fop - 1.0) < 1e-4,
+              "state opacity clamped to maximum 1.0");
+        const std::string missing_id = "missing_state";
+        check(wde_state_get_widget(ah, utf8_ptr(missing_id), utf8_len(missing_id), &fx, &fy, &fen, &ffl, &fop, &fgr) == WDE_STATUS_NO_EVENT,
+              "missing widget state returns NO_EVENT");
+        uint32_t muf = 77u;
+        check(wde_state_get_user_flags(ah, utf8_ptr(missing_id), utf8_len(missing_id), &muf) == WDE_STATUS_NO_EVENT && muf == 0u,
+              "missing user_flags returns NO_EVENT and zeroes out value");
+        check(wde_state_get_user_flags(ah, utf8_ptr(flagw), utf8_len(flagw), nullptr) == WDE_ERR_INVALID_ARG,
+              "state user_flags rejects null output");
+        std::string long_path(32768, 'p');
+        check(wde_state_load(ah, nullptr, 0) == WDE_ERR_INVALID_ARG &&
+              wde_state_load(ah, utf8_ptr(long_path), utf8_len(long_path)) == WDE_ERR_INVALID_ARG &&
+              wde_state_save(ah, utf8_ptr(long_path), utf8_len(long_path)) == WDE_ERR_INVALID_ARG,
+              "state load/save reject null and >32767-byte paths");
+
+        bool reg_ok = true;
+        for (int i = 0; i < 10; ++i) {
+            const std::string id = "w" + std::to_string(i);
+            const std::string name = "Widget " + std::to_string(i);
+            reg_ok = reg_ok &&
+                wde_registry_register_builtin(ah, utf8_ptr(id), utf8_len(id), utf8_ptr(name), utf8_len(name),
+                                              aw, ar, 30, 40) == WDE_OK;
+        }
+        check(reg_ok && wde_registry_count(ah) == 10, "ten builtins registered for manager tests");
+        check(wde_manager_create(ah) == WDE_OK &&
+              wde_manager_set_visible(ah, 1) == WDE_OK &&
+              wde_manager_is_visible(ah) == 1,
+              "manager created and shown");
+        check(wde_manager_render(ah) == WDE_OK, "manager renders ten builtins");
+
+        check(wde_manager_handle_wheel(ah, 0) == 0 &&
+              wde_manager_handle_wheel(ah, -120) == 1 &&
+              wde_manager_handle_wheel(ah, -120) == 1 &&
+              wde_manager_handle_wheel(ah, -120) == 0,
+              "manager list wheel scrolls and clamps at bottom");
+        check(wde_manager_render(ah) == WDE_OK, "manager renders scrolled list");
+        check(wde_manager_handle_wheel(ah, 120) == 1 &&
+              wde_manager_handle_wheel(ah, 120) == 1 &&
+              wde_manager_handle_wheel(ah, 120) == 0,
+              "manager list wheel scrolls back and clamps at top");
+        check(wde_manager_handle_wheel(ah, -120) == 1 &&
+              wde_manager_handle_wheel(ah, -120) == 1,
+              "manager list scrolled to bottom for row click");
+
+        const int32_t row9_enable = wde::ManagerZone::kRowBase + 9 * wde::ManagerZone::kRowStride + wde::ManagerZone::kColEnable;
+        check(wde_manager_handle_zone_click(ah, row9_enable) == WDE_OK, "manager row9 enable clicked");
+        int32_t wx=0, wy=0, wen=1, wfl=0; double wop=0; uint32_t wgr=0;
+        const std::string w9 = "w9", w0 = "w0";
+        check(wde_state_get_widget(ah, utf8_ptr(w9), utf8_len(w9), &wx, &wy, &wen, &wfl, &wop, &wgr) == WDE_OK && wen == 0 &&
+              wde_state_get_widget(ah, utf8_ptr(w0), utf8_len(w0), &wx, &wy, &wen, &wfl, &wop, &wgr) == WDE_OK && wen == 1,
+              "scrolled row click toggles only the target entry");
+        check(wde_manager_handle_zone_click(ah, row9_enable) == WDE_OK &&
+              wde_state_get_widget(ah, utf8_ptr(w9), utf8_len(w9), &wx, &wy, &wen, &wfl, &wop, &wgr) == WDE_OK && wen == 1,
+              "second row click re-enables entry");
+        const int32_t invalid_row_zone = wde::ManagerZone::kRowBase + 10 * wde::ManagerZone::kRowStride + wde::ManagerZone::kColEnable;
+        check(wde_manager_handle_zone_click(ah, invalid_row_zone) == WDE_ERR_INVALID_ARG,
+              "manager rejects out-of-range row zone");
+        check(wde_manager_handle_zone_click(ah, wde::ManagerZone::kFilterPlugins) == WDE_OK &&
+              wde_manager_handle_wheel(ah, -120) == 0,
+              "plugin filter with no plugins does not scroll");
+        check(wde_manager_handle_zone_click(ah, wde::ManagerZone::kFilterAll) == WDE_OK &&
+              wde_manager_handle_wheel(ah, -120) == 1,
+              "filter switch resets list scroll to top");
+
+        check(wde_manager_handle_zone_click(ah, wde::ManagerZone::kFilterDocs) == WDE_OK,
+              "switch to Docs filter");
+        check(wde_manager_handle_text_input(ah, 0xD83D) == 0 &&
+              wde_manager_handle_text_input(ah, 0xDE00) == 1,
+              "manager docs combines surrogate pair into one codepoint");
+        check(wde_manager_handle_text_input(ah, 8) == 1 &&
+              wde_manager_handle_text_input(ah, 8) == 0,
+              "manager docs backspace removes whole UTF-8 emoji then ignores empty");
+        check(wde_manager_handle_text_input(ah, 0xDC00) == 0,
+              "manager docs ignores lone low surrogate");
+        check(wde_manager_handle_text_input(ah, 0xD83D) == 0 &&
+              wde_manager_handle_text_input(ah, 'a') == 1 &&
+              wde_manager_handle_text_input(ah, 8) == 1 &&
+              wde_manager_handle_text_input(ah, 8) == 0,
+              "high surrogate followed by ASCII clears pending and accepts ASCII");
+        check(wde_manager_handle_text_input(ah, 0xD83D) == 0 &&
+              wde_manager_handle_text_input(ah, 0xD83D) == 0 &&
+              wde_manager_handle_text_input(ah, 0xDE00) == 1 &&
+              wde_manager_handle_text_input(ah, 27) == 1 &&
+              wde_manager_handle_text_input(ah, 27) == 0,
+              "consecutive high surrogates replace pending and escape clears query");
+        check(wde_manager_handle_text_input(ah, 0xD83D) == 0 &&
+              wde_manager_set_visible(ah, 0) == WDE_OK &&
+              wde_manager_set_visible(ah, 1) == WDE_OK &&
+              wde_manager_handle_text_input(ah, 0xDC00) == 0 &&
+              wde_manager_handle_text_input(ah, 8) == 0,
+              "hiding manager clears pending high surrogate");
+        check(wde_manager_handle_text_input(ah, 0xD83D) == 0 &&
+              wde_manager_handle_zone_click(ah, wde::ManagerZone::kFilterAll) == WDE_OK &&
+              wde_manager_handle_zone_click(ah, wde::ManagerZone::kFilterDocs) == WDE_OK &&
+              wde_manager_handle_text_input(ah, 0xDC00) == 0 &&
+              wde_manager_handle_text_input(ah, 8) == 0,
+              "switching filters clears pending high surrogate");
+        check(wde_manager_set_visible(ah, 0) == WDE_OK, "hide manager for query length test");
+        bool query64_ok = true;
+        for (int i = 0; i < 64; ++i) query64_ok = query64_ok && (wde_manager_handle_text_input(ah, 'a') == 1);
+        check(query64_ok, "manager docs query accepts 64 bytes");
+        check(wde_manager_handle_text_input(ah, 'a') == 0, "manager docs query rejects byte 65");
+        check(wde_manager_handle_text_input(ah, 27) == 1 &&
+              wde_manager_handle_text_input(ah, 27) == 0,
+              "manager docs escape clears non-empty query and ignores empty");
+        check(wde_manager_set_visible(ah, 1) == WDE_OK, "show manager after query length test");
+        check(wde_manager_handle_zone_click(ah, 999) == WDE_ERR_INVALID_ARG,
+              "manager rejects unknown zone id");
+        wde_manager_destroy(ah);
+
+        const std::string saved_id = "saved";
+        check(wde_state_set_widget(ah, utf8_ptr(saved_id), utf8_len(saved_id), 111, 123, 0,
+                                   static_cast<int32_t>(WDE_WIN_TRANSPARENT | WDE_WIN_ALWAYS_ON_TOP),
+                                   0.6, 0u, nullptr, 0) == WDE_OK,
+              "saved builtin state prepared");
+        WidgetWindow* sw = nullptr;
+        const char* sw_title = "SavedStateTest";
+        check(wde_window_create(ah, 20, 20, 240, 120, WDE_WIN_TRANSPARENT | WDE_WIN_DRAGGABLE,
+                                reinterpret_cast<const uint8_t*>(sw_title),
+                                static_cast<uint32_t>(std::strlen(sw_title)), &sw) == WDE_OK && sw != nullptr,
+              "saved-state builtin window created");
+        WidgetRenderer* sr = nullptr;
+        check(wde_renderer_attach(ah, sw, &sr) == WDE_OK && sr != nullptr,
+              "saved-state builtin renderer attached");
+        const std::string saved_name = "Saved";
+        check(wde_registry_register_builtin(ah, utf8_ptr(saved_id), utf8_len(saved_id),
+                                            utf8_ptr(saved_name), utf8_len(saved_name), sw, sr, 10, 20) == WDE_OK,
+              "builtin registration applies saved state");
+        int32_t sbx=0, sby=0, sbw=0, sbh=0;
+        check(wde_window_get_bounds(sw, &sbx, &sby, &sbw, &sbh) == WDE_OK && sbx == 111 && sby == 123,
+              "saved position applied to registered builtin window");
+        const int32_t smode = wde_window_get_mode(sw);
+        check((smode & (WDE_WIN_TRANSPARENT | WDE_WIN_ALWAYS_ON_TOP | WDE_WIN_HIDDEN)) ==
+                  (WDE_WIN_TRANSPARENT | WDE_WIN_ALWAYS_ON_TOP | WDE_WIN_HIDDEN) &&
+              (smode & WDE_WIN_DRAGGABLE) == 0 &&
+              wde_window_is_visible(sw) == 0,
+              "saved flags/enabled hide window and replace creation mode");
+        check(wde_state_get_widget(ah, utf8_ptr(saved_id), utf8_len(saved_id), &kx, &ky, &ken, &kfl, &kop, &kgr) == WDE_OK &&
+              std::fabs(kop - 0.6) < 1e-4,
+              "registered builtin preserves saved opacity");
+        check(wde_registry_register_builtin(ah, utf8_ptr(saved_id), utf8_len(saved_id),
+                                            utf8_ptr(saved_name), utf8_len(saved_name), sw, sr, 10, 20) == WDE_ERR_INVALID_ARG,
+              "duplicate builtin registration rejected");
+        const std::string bad_id = "bad[id]";
+        check(wde_registry_register_builtin(ah, utf8_ptr(bad_id), utf8_len(bad_id),
+                                            utf8_ptr(saved_name), utf8_len(saved_name), sw, sr, 10, 20) == WDE_ERR_INVALID_ARG,
+              "builtin registration rejects unsafe widget id");
+        WidgetHost* other_host = nullptr;
+        check(wde_host_create(WDE_ADAPTER_LOW_POWER, &other_host) == WDE_OK && other_host != nullptr,
+              "other host created for ownership test");
+        WidgetWindow* ow = nullptr;
+        const char* ow_title = "AuditOtherOwner";
+        check(wde_window_create(other_host, 20, 20, 120, 80, WDE_WIN_TRANSPARENT,
+                                reinterpret_cast<const uint8_t*>(ow_title),
+                                static_cast<uint32_t>(std::strlen(ow_title)), &ow) == WDE_OK && ow != nullptr,
+              "other-host window created");
+        WidgetRenderer* orr = nullptr;
+        check(wde_renderer_attach(other_host, ow, &orr) == WDE_OK && orr != nullptr,
+              "other-host renderer attached");
+        const std::string foreign_id = "foreign";
+        check(wde_registry_register_builtin(ah, utf8_ptr(foreign_id), utf8_len(foreign_id),
+                                            utf8_ptr(saved_name), utf8_len(saved_name), ow, orr, 10, 20) == WDE_ERR_INVALID_ARG,
+              "builtin registration rejects window/renderer from another host");
+        wde_host_destroy(other_host);
+        wde_host_destroy(ah);
+        std::filesystem::remove(state_path);
+    }
+
+    // 8f. Audit regressions: plugin grants, scan preservation, script hot reload, registry sync/reload
+    {
+        const std::filesystem::path tmp_plug = std::filesystem::temp_directory_path() / "hiraeth_audit_plugin_test";
+        std::filesystem::remove_all(tmp_plug);
+        const std::filesystem::path alpha_dir = tmp_plug / "auditalpha";
+        const std::filesystem::path manifest_path = alpha_dir / "widget.toml";
+        const std::filesystem::path script_path = alpha_dir / "behavior.hscript";
+        const std::filesystem::path plug_state_path = tmp_plug / "audit_plugin_state.cfg";
+        const std::string manifest_v1 =
+            "[widget]\n"
+            "id = \"auditalpha\"\n"
+            "name = \"Audit Alpha\"\n"
+            "version = \"1.0.0\"\n"
+            "schema_version = 1\n"
+            "[window]\n"
+            "x = 60\n"
+            "y = 80\n"
+            "width = 220\n"
+            "height = 100\n"
+            "resizable = true\n"
+            "always_on_top = true\n"
+            "[render]\n"
+            "refresh_ms = 1000\n"
+            "[capabilities]\n"
+            "required = [\"clock\"]\n"
+            "optional = [\"network\", \"battery\"]\n"
+            "[script]\n"
+            "file = \"behavior.hscript\"\n"
+            "[[element]]\n"
+            "id = \"label\"\n"
+            "type = \"text\"\n"
+            "x = 4\n"
+            "y = 4\n"
+            "w = 100\n"
+            "h = 20\n"
+            "text = \"stub\"\n"
+            "[[zone]]\n"
+            "id = \"tap\"\n"
+            "x = 0\n"
+            "y = 0\n"
+            "w = 50\n"
+            "h = 30\n";
+        const std::string manifest_v2 =
+            "[widget]\n"
+            "id = \"auditalpha\"\n"
+            "name = \"Audit Alpha V2\"\n"
+            "version = \"1.1.0\"\n"
+            "schema_version = 1\n"
+            "[window]\n"
+            "x = 88\n"
+            "y = 96\n"
+            "width = 240\n"
+            "height = 120\n"
+            "resizable = false\n"
+            "always_on_top = false\n"
+            "click_through = true\n"
+            "[render]\n"
+            "refresh_ms = 1000\n"
+            "[capabilities]\n"
+            "required = [\"clock\"]\n"
+            "optional = [\"network\", \"battery\"]\n"
+            "[script]\n"
+            "file = \"behavior.hscript\"\n"
+            "[[element]]\n"
+            "id = \"label\"\n"
+            "type = \"text\"\n"
+            "x = 4\n"
+            "y = 4\n"
+            "w = 120\n"
+            "h = 20\n"
+            "text = \"stub\"\n"
+            "[[zone]]\n"
+            "id = \"tap\"\n"
+            "x = 0\n"
+            "y = 0\n"
+            "w = 50\n"
+            "h = 30\n"
+            "[[zone]]\n"
+            "id = \"tap2\"\n"
+            "x = 50\n"
+            "y = 0\n"
+            "w = 50\n"
+            "h = 30\n";
+        write_file(manifest_path, manifest_v1);
+        write_file(script_path, "fn on_load() { set_text(\"label\", \"ready\") }\n");
+
+        WidgetHost* plug_host = nullptr;
+        check(wde_host_create(WDE_ADAPTER_LOW_POWER, &plug_host) == WDE_OK && plug_host != nullptr,
+              "plugin audit host created");
+        WidgetWindow* aux_win = nullptr;
+        const char* aux_title = "PluginAuxRender";
+        check(wde_window_create(plug_host, 40, 40, 260, 140, WDE_WIN_TRANSPARENT,
+                                reinterpret_cast<const uint8_t*>(aux_title),
+                                static_cast<uint32_t>(std::strlen(aux_title)), &aux_win) == WDE_OK && aux_win != nullptr,
+              "plugin render target window created");
+        WidgetRenderer* aux_ren = nullptr;
+        check(wde_renderer_attach(plug_host, aux_win, &aux_ren) == WDE_OK && aux_ren != nullptr,
+              "plugin render target renderer attached");
+        const std::string plug_dir_s = tmp_plug.string();
+        check(wde_plugins_scan(plug_host, nullptr, 0) == WDE_ERR_INVALID_ARG,
+              "plugin scan rejects null directory");
+        check(wde_plugins_scan(plug_host, utf8_ptr(plug_dir_s), utf8_len(plug_dir_s)) == 1 && wde_plugins_issue_count(plug_host) == 0,
+              "plugin scan loads alpha without issues");
+        {
+            const std::string info = plugin_info(plug_host, 0);
+            check(info.find("auditalpha v1.0.0 (Audit Alpha)") != std::string::npos &&
+                  info.find("enabled=1") != std::string::npos &&
+                  info.find("grant=65 ") != std::string::npos &&
+                  info.find("elements=1") != std::string::npos &&
+                  info.find("zones=1") != std::string::npos &&
+                  info.find("script=1") != std::string::npos &&
+                  info.find("error=") == std::string::npos,
+                  "plugin info reflects manifest, safe default grant, script and zones");
+        }
+        {
+            int32_t lx=0, ly=0, lw=0, lh=0, lf=0;
+            const uint32_t expected = WDE_WIN_DRAGGABLE | WDE_WIN_RESIZABLE | WDE_WIN_TRANSPARENT | WDE_WIN_ALWAYS_ON_TOP;
+            check(wde_plugin_get_layout(plug_host, 0, &lx, &ly, &lw, &lh, &lf) == WDE_OK &&
+                  lx == 60 && ly == 80 && lw == 220 && lh == 100 &&
+                  (static_cast<uint32_t>(lf) & expected) == expected &&
+                  (static_cast<uint32_t>(lf) & WDE_WIN_CLICK_THROUGH) == 0 &&
+                  (static_cast<uint32_t>(lf) & WDE_WIN_DESKTOP_ZORDER) == 0,
+                  "plugin layout maps manifest geometry and window flags");
+        }
+        check(wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK, "scanned plugin renders");
+
+        check(wde_plugin_set_cap_grant(plug_host, 0, 0u, 1) == WDE_ERR_INVALID_ARG &&
+              wde_plugin_set_cap_grant(plug_host, 0, 1u << 20, 1) == WDE_ERR_INVALID_ARG &&
+              wde_plugin_set_cap_grant(plug_host, 0, wde::kCapSystemMetrics, 1) == WDE_ERR_INVALID_ARG,
+              "capability grant rejects zero, unknown and undeclared bits");
+        check(wde_plugin_set_cap_grant(plug_host, 0, wde::kCapNetwork, 1) == WDE_OK &&
+              plugin_info(plug_host, 0).find("grant=73 ") != std::string::npos,
+              "capability grant network updates mask to 73");
+        check(wde_plugin_set_cap_grant(plug_host, 0, wde::kCapBattery, 0) == WDE_OK &&
+              plugin_info(plug_host, 0).find("grant=9 ") != std::string::npos,
+              "capability revoke battery updates mask to 9");
+        check(wde_plugin_set_cap_grant(plug_host, 0, wde::kCapBattery, 1) == WDE_OK &&
+              plugin_info(plug_host, 0).find("grant=73 ") != std::string::npos,
+              "capability grant restores mask to 73");
+
+        check(wde_plugin_set_enabled(plug_host, 0, 0) == WDE_OK &&
+              plugin_info(plug_host, 0).find("enabled=0") != std::string::npos,
+              "plugin can be disabled");
+        write_file(tmp_plug / "bad" / "widget.toml",
+            "[widget]\nid = \"bad id\"\nschema_version = 1\n"
+            "[[element]]\ntype = \"text\"\nx = 4\ny = 4\ntext = \"broken\"\n");
+        check(wde_plugins_scan(plug_host, utf8_ptr(plug_dir_s), utf8_len(plug_dir_s)) == 1 && wde_plugins_issue_count(plug_host) == 1,
+              "rescan skips invalid plugin and records issue");
+        {
+            const std::string info = plugin_info(plug_host, 0);
+            check(info.find("enabled=0") != std::string::npos &&
+                  info.find("grant=73 ") != std::string::npos,
+                  "rescan preserves existing plugin enabled state and granted caps");
+        }
+        const std::string missing_dir = (tmp_plug / "does_not_exist").string();
+        check(wde_plugins_scan(plug_host, utf8_ptr(missing_dir), utf8_len(missing_dir)) == 0 &&
+              wde_plugins_count(plug_host) == 1 && wde_plugins_issue_count(plug_host) == 1,
+              "failed scan of missing directory preserves plugin list and issues");
+        {
+            uint8_t ebuf[256]{};
+            uint32_t elen = 0;
+            check(wde_last_error_utf8(plug_host, ebuf, sizeof(ebuf), &elen) == WDE_OK && elen > 0,
+                  "missing plugin directory surfaces host error");
+            const std::string info = plugin_info(plug_host, 0);
+            check(info.find("enabled=0") != std::string::npos &&
+                  info.find("grant=73 ") != std::string::npos,
+                  "failed scan preserves plugin metadata");
+        }
+        std::filesystem::remove_all(tmp_plug / "bad");
+        check(wde_plugins_scan(plug_host, utf8_ptr(plug_dir_s), utf8_len(plug_dir_s)) == 1 && wde_plugins_issue_count(plug_host) == 0,
+              "rescan clears issue after invalid folder removed");
+        check(wde_plugin_render(plug_host, 0, aux_ren) == WDE_ERR_INVALID_ARG,
+              "disabled plugin render is rejected");
+        check(wde_plugin_set_enabled(plug_host, 0, 1) == WDE_OK &&
+              wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK,
+              "re-enabled plugin renders");
+
+        write_file(script_path, "fn on_load( {\n");
+        bump_mtime(script_path, 2);
+        check(wde_plugin_check_hot_reload(plug_host) == 0 && wde_plugins_issue_count(plug_host) == 1,
+              "broken script hot reload records issue");
+        check(wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK,
+              "broken script hot reload keeps previous behavior active");
+        write_file(script_path, "let broken = bad_fn()\nfn on_load() { set_text(\"label\", \"ready\") }\n");
+        bump_mtime(script_path, 3);
+        check(wde_plugin_check_hot_reload(plug_host) == 1 && wde_plugins_issue_count(plug_host) == 0,
+              "script runtime init error hot reload clears compile issue");
+        check(plugin_info(plug_host, 0).find("error=") != std::string::npos &&
+              wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK,
+              "script runtime init error is exposed and plugin still renders");
+        write_file(script_path, "let ready = set_text(\"label\", \"ready\")\nfn on_load() {}\n");
+        bump_mtime(script_path, 4);
+        check(wde_plugin_check_hot_reload(plug_host) == 1 && wde_plugins_issue_count(plug_host) == 0 &&
+              plugin_info(plug_host, 0).find("error=") == std::string::npos &&
+              wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK,
+              "good script hot reload clears plugin runtime error");
+
+        check(wde_state_load(plug_host, utf8_ptr(plug_state_path.string()), utf8_len(plug_state_path.string())) == WDE_OK,
+              "plugin state file initialized");
+        check(wde_state_set_widget(plug_host, utf8_ptr("auditalpha"), 10, 123, 134, 0,
+                                   static_cast<int32_t>(WDE_WIN_TRANSPARENT), 0.5,
+                                   wde::kCapClock | (1u << 31), nullptr, 0) == WDE_OK,
+              "plugin saved state prepared with unknown cap bit");
+        check(wde_registry_sync_plugins(plug_host, utf8_ptr(plug_dir_s), utf8_len(plug_dir_s)) == 1 &&
+              wde_registry_count(plug_host) == 1 && wde_plugins_issue_count(plug_host) == 0,
+              "registry sync creates plugin window from saved state");
+        {
+            const std::string info = plugin_info(plug_host, 0);
+            check(info.find("enabled=0") != std::string::npos &&
+                  info.find("grant=1 ") != std::string::npos,
+                  "registry sync applies saved enabled state and masks unknown cap bit");
+        }
+        check(wde_plugin_render(plug_host, 0, aux_ren) == WDE_ERR_INVALID_ARG,
+              "plugin disabled via saved state rejects render after sync");
+        HWND alpha_hwnd = FindWindowW(L"HiraethWidgetWindowClass", L"Audit Alpha");
+        check(alpha_hwnd != nullptr && IsWindowVisible(alpha_hwnd) == FALSE,
+              "registry sync creates hidden plugin window with manifest title");
+        {
+            RECT rc{};
+            check(alpha_hwnd != nullptr && GetWindowRect(alpha_hwnd, &rc) == TRUE && rc.left == 123 && rc.top == 134,
+                  "registry sync applies saved plugin position");
+        }
+
+        write_file(manifest_path, manifest_v2);
+        bump_mtime(manifest_path, 5);
+        check(wde_plugin_check_hot_reload(plug_host) == 1 && wde_plugins_issue_count(plug_host) == 0,
+              "manifest v2 hot reload succeeds");
+        {
+            const std::string info = plugin_info(plug_host, 0);
+            check(info.find("auditalpha v1.1.0 (Audit Alpha V2)") != std::string::npos &&
+                  info.find("enabled=0") != std::string::npos &&
+                  info.find("grant=1 ") != std::string::npos &&
+                  info.find("zones=2") != std::string::npos &&
+                  info.find("error=") == std::string::npos,
+                  "hot reload updates plugin metadata and preserves disabled/enabled caps");
+            int32_t lx=0, ly=0, lw=0, lh=0, lf=0;
+            const uint32_t expected = WDE_WIN_DRAGGABLE | WDE_WIN_TRANSPARENT | WDE_WIN_CLICK_THROUGH | WDE_WIN_DESKTOP_ZORDER;
+            check(wde_plugin_get_layout(plug_host, 0, &lx, &ly, &lw, &lh, &lf) == WDE_OK &&
+                  lx == 88 && ly == 96 && lw == 240 && lh == 120 &&
+                  (static_cast<uint32_t>(lf) & expected) == expected &&
+                  (static_cast<uint32_t>(lf) & WDE_WIN_RESIZABLE) == 0 &&
+                  (static_cast<uint32_t>(lf) & WDE_WIN_ALWAYS_ON_TOP) == 0,
+                  "hot reload updates layout geometry and flags");
+        }
+        HWND old_title_hwnd = FindWindowW(L"HiraethWidgetWindowClass", L"Audit Alpha");
+        HWND new_title_hwnd = FindWindowW(L"HiraethWidgetWindowClass", L"Audit Alpha V2");
+        check(old_title_hwnd == nullptr && new_title_hwnd != nullptr && new_title_hwnd == alpha_hwnd &&
+              IsWindowVisible(new_title_hwnd) == FALSE,
+              "hot reload renames existing plugin window and keeps it hidden");
+        check(wde_registry_reset_positions(plug_host) == WDE_OK,
+              "registry reset positions uses hot-reloaded manifest defaults");
+        {
+            int32_t rx=0, ry=0, r_en=1, rfl=0; double rop=0; uint32_t rgr=0;
+            const std::string aid = "auditalpha";
+            check(wde_state_get_widget(plug_host, utf8_ptr(aid), utf8_len(aid), &rx, &ry, &r_en, &rfl, &rop, &rgr) == WDE_OK &&
+                  rx == 88 && ry == 96 && r_en == 0 && rfl == 27 &&
+                  std::fabs(rop - 0.5) < 1e-4 && rgr == 1u,
+                  "reset positions saves hot-reloaded defaults and preserves plugin state");
+            RECT rc{};
+            check(new_title_hwnd != nullptr && GetWindowRect(new_title_hwnd, &rc) == TRUE && rc.left == 88 && rc.top == 96,
+                  "reset positions moves plugin window to manifest defaults");
+        }
+
+        std::filesystem::remove(manifest_path);
+        check(wde_plugin_check_hot_reload(plug_host) == 0 && wde_plugins_issue_count(plug_host) == 1,
+              "missing manifest hot reload records issue");
+        check(plugin_issue_name(plug_host, 0) == "auditalpha" &&
+              plugin_issue_summary(plug_host, 0).find("not found") != std::string::npos,
+              "missing manifest issue exposes folder name and summary");
+        {
+            const std::string info = plugin_info(plug_host, 0);
+            check(info.find("v1.1.0") != std::string::npos &&
+                  info.find("enabled=0") != std::string::npos,
+                  "missing manifest hot reload keeps last valid plugin");
+        }
+        write_file(manifest_path, manifest_v2);
+        check(wde_plugin_check_hot_reload(plug_host) == 1 && wde_plugins_issue_count(plug_host) == 0,
+              "restored manifest hot reload clears missing-file issue");
+        check(wde_plugin_set_enabled(plug_host, 0, 1) == WDE_OK &&
+              wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK,
+              "re-enabled plugin renders after restored manifest");
+
+        const std::string missing_registry_dir = (tmp_plug / "missing_registry_dir").string();
+        check(wde_registry_sync_plugins(plug_host, utf8_ptr(missing_registry_dir), utf8_len(missing_registry_dir)) == 0 &&
+              wde_registry_count(plug_host) == 1 && wde_plugins_count(plug_host) == 1 && wde_plugins_issue_count(plug_host) == 0,
+              "failed registry plugin sync preserves existing registry and plugin");
+        {
+            uint8_t ebuf[256]{};
+            uint32_t elen = 0;
+            check(wde_last_error_utf8(plug_host, ebuf, sizeof(ebuf), &elen) == WDE_OK && elen > 0,
+                  "failed registry plugin sync records host error");
+        }
+        check(wde_registry_sync_plugins(plug_host, utf8_ptr(plug_dir_s), 0) == WDE_ERR_INVALID_ARG,
+              "registry plugin sync rejects empty path length");
+        check(wde_plugin_render(plug_host, 0, aux_ren) == WDE_OK,
+              "plugin remains renderable after failed registry sync");
+        wde_host_destroy(plug_host);
+        std::filesystem::remove_all(tmp_plug);
+    }
+
+    // 8g. Audit regressions: validator diagnostics, script VM rollback, UTF-8 truncation
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+
+        std::string flood =
+            "[widget]\n"
+            "id = \"flood\"\n"
+            "name = \"Flood\"\n"
+            "version = \"1.0.0\"\n"
+            "schema_version = 1\n"
+            "[window]\n"
+            "width = \"wide\"\n"
+            "height = 100\n"
+            "[render]\n"
+            "refresh_ms = 1000\n"
+            "[capabilities]\n"
+            "optional = [";
+        for (int i = 0; i < 70; ++i) {
+            if (i > 0) flood += ", ";
+            flood += "\"nope" + std::to_string(i) + "\"";
+        }
+        flood += "]\n[[element]]\ntype = \"text\"\nx = 4\ny = 4\ntext = \"x\"\n";
+        wde::PluginManifest fm;
+        wde::ManifestValidationResult fd;
+        const bool fok = wde::validate_manifest_text(flood, fm, fd);
+        check(!fok && fd.has_errors() && fd.error_count() == 1u && fd.warning_count() == 70u &&
+              fd.dropped_warnings == 7u && fd.dropped_errors == 0u &&
+              fd.diagnostics.size() == 64u &&
+              wde::first_manifest_error(fd).find("width") != std::string::npos,
+              "validator caps stored diagnostics while counting all warnings and preserving errors");
+
+        check(!wde::is_valid_plugin_id(".") && !wde::is_valid_plugin_id("..") &&
+              !wde::is_valid_plugin_id("trail.") && wde::is_valid_plugin_id("ok.id"),
+              "plugin id rejects dot traversal and trailing dot");
+        {
+            wde::PluginManifest tm;
+            wde::ManifestValidationResult td;
+            const std::string trailing =
+                "[widget]\nid = \"trail.\"\nname = \"T\"\nversion = \"1.0.0\"\nschema_version = 1\n"
+                "[[element]]\ntype = \"text\"\nx = 4\ny = 4\ntext = \"x\"\n";
+            check(!wde::validate_manifest_text(trailing, tm, td) &&
+                  wde::first_manifest_error(td).find("invalid widget id") != std::string::npos,
+                  "manifest with trailing-dot widget id rejected");
+        }
+
+        wde::PluginManifest bm;
+        wde::PluginElement label;
+        label.id = "label";
+        label.kind = wde::ElementKind::Text;
+        label.x = 4; label.y = 4; label.text = "stub";
+        bm.elements.push_back(label);
+        wde::BehaviorProgram init_bad;
+        std::string ierr;
+        check(wde::compile_behavior_script(
+                  "let x = 7\nlet y = set_text(\"label\", \"partial\")\nlet z = bad_fn()\n",
+                  init_bad, ierr),
+              "failing top-level init script compiles");
+        wde::BehaviorContext bctx;
+        wde::reset_behavior_context(bctx, &bm, nullptr);
+        check(!wde::run_behavior_handler(init_bad, bctx, "on_load", {}) &&
+              !bctx.initialized &&
+              bctx.vars.find("x") == bctx.vars.end() &&
+              bctx.overrides.find("label") == bctx.overrides.end() &&
+              bctx.last_error.find("(init)") != std::string::npos,
+              "failed script init rolls back vars and overrides");
+        wde::BehaviorProgram init_good;
+        std::string gerr;
+        check(wde::compile_behavior_script(
+                  "let ok = set_text(\"label\", \"ok\")\nfn on_load() {}\n", init_good, gerr),
+              "retry top-level init script compiles");
+        check(wde::run_behavior_handler(init_good, bctx, "on_load", {}) &&
+              bctx.initialized && bctx.last_error.empty(),
+              "failed script init can be retried cleanly");
+        const auto* ov = wde::find_behavior_override(bctx, "label");
+        check(ov != nullptr && ov->props.find("text") != ov->props.end() &&
+              ov->props.at("text").as_string() == "ok",
+              "retry init applies element override");
+
+        wde::PluginManifest no_cap_manifest = bm;
+        no_cap_manifest.granted_caps = 0;
+        wde::BehaviorProgram now_prog;
+        std::string nerr;
+        check(wde::compile_behavior_script(
+                  "let t = now()\nfn on_load() { set_text(\"label\", str(t)) }\n", now_prog, nerr),
+              "now() script compiles");
+        wde::BehaviorContext c1;
+        uint32_t denied = 0;
+        wde::reset_behavior_context(c1, &no_cap_manifest, &denied);
+        c1.now_ms = 4321;
+        check(wde::run_behavior_handler(now_prog, c1, "on_load", {}) &&
+              denied == 1u && c1.last_error.empty(),
+              "now() without clock capability notes denial");
+        {
+            const auto* o = wde::find_behavior_override(c1, "label");
+            check(o != nullptr && o->props.find("text") != o->props.end() &&
+                  o->props.at("text").as_string() == "0",
+                  "ungranted now() returns 0");
+        }
+        wde::PluginManifest cap_manifest = bm;
+        cap_manifest.granted_caps = wde::kCapClock;
+        wde::BehaviorContext c2;
+        uint32_t denied2 = 0;
+        wde::reset_behavior_context(c2, &cap_manifest, &denied2);
+        c2.now_ms = 4321;
+        check(wde::run_behavior_handler(now_prog, c2, "on_load", {}) &&
+              denied2 == 0u && c2.last_error.empty(),
+              "now() with clock capability does not note denial");
+        {
+            const auto* o = wde::find_behavior_override(c2, "label");
+            check(o != nullptr && o->props.find("text") != o->props.end() &&
+                  o->props.at("text").as_string() == "4321",
+                  "granted now() returns provided timestamp");
+        }
+
+        const std::string utf8 = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80";
+        bool trunc_ok = utf8.size() == 10;
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 0) == "";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 1) == "a";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 2) == "a";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 3) == "a\xC3\xA9";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 4) == "a\xC3\xA9";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 5) == "a\xC3\xA9";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 6) == "a\xC3\xA9\xE2\x82\xAC";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 7) == "a\xC3\xA9\xE2\x82\xAC";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 8) == "a\xC3\xA9\xE2\x82\xAC";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 9) == "a\xC3\xA9\xE2\x82\xAC";
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 10) == utf8;
+        trunc_ok = trunc_ok && wde::truncate_utf8_bytes(utf8, 100) == utf8;
+        check(trunc_ok, "truncate_utf8_bytes never splits a multibyte sequence");
+
+        wde::BehaviorValue v_nan = wde::BehaviorValue::make_number(qnan);
+        wde::BehaviorValue v_inf = wde::BehaviorValue::make_number(inf);
+        wde::BehaviorValue s_nan = wde::BehaviorValue::make_string("NaN");
+        wde::BehaviorValue s_inf = wde::BehaviorValue::make_string("Inf");
+        wde::BehaviorValue s_junk = wde::BehaviorValue::make_string("42x");
+        wde::BehaviorValue s_num = wde::BehaviorValue::make_string("42");
+        check(v_nan.as_number() == 0.0 && v_inf.as_number() == 0.0 &&
+              s_nan.as_number() == 0.0 && s_inf.as_number() == 0.0 &&
+              s_junk.as_number() == 0.0 && s_num.as_number() == 42.0,
+              "behavior numeric coercion rejects non-finite and trailing junk");
     }
 
     // 9. Exe dir provider

@@ -42,6 +42,9 @@ enum PluginCap : uint32_t {
     kCapBattery        = 1u << 6
 };
 
+inline constexpr uint32_t kKnownPluginCaps =
+    kCapClock | kCapSystemMetrics | kCapFilesystemRead | kCapNetwork | kCapMedia | kCapProcess | kCapBattery;
+
 enum class ElementKind : uint32_t {
     RoundRect = 0,
     GradRect  = 1,
@@ -88,6 +91,8 @@ struct ManifestDiagnostic {
 
 struct ManifestValidationResult {
     bool ok = true;
+    uint32_t dropped_errors = 0;
+    uint32_t dropped_warnings = 0;
     std::vector<ManifestDiagnostic> diagnostics;
 
     void add(ManifestDiagnostic::Severity severity, int line, std::string section, std::string key, std::string message);
@@ -123,6 +128,7 @@ struct PluginManifest {
     bool enabled = true;
     uint32_t denied_attempts = 0;
     uint64_t last_write_time = 0;
+    uint64_t last_script_write_time = 0;
     uint64_t last_render_ms = 0;  // runtime throttle state for [render].refresh_ms
     uint32_t warning_count = 0;
     std::vector<ManifestDiagnostic> diagnostics;

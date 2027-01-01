@@ -128,7 +128,7 @@ public:
     void destroy_target_resources(SwapChainTarget* target) override;
 
     bool upload_texture_rgba8(uint32_t tex_id, uint32_t width, uint32_t height, const uint8_t* rgba, uint32_t byte_len, std::string& err_out) override;
-    bool destroy_texture(uint32_t tex_id) override;
+    bool destroy_texture(uint32_t tex_id, std::string& err_out) override;
 
     bool decode_scene(SwapChainTarget* target, const uint8_t* bytes, uint32_t byte_len, std::string& err_out) override;
     int32_t present_target(SwapChainTarget* target, uint32_t sync_interval, std::string& err_out) override;
